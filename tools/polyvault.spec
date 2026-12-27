@@ -18,9 +18,12 @@ for pkg in ("manifold3d", "gdcm", "_gdcm"):
     if importlib.util.find_spec(pkg) is not None:
         binaries += collect_dynamic_libs(pkg)
 
-for pkg in ("pydicom", "gdcm", "_gdcm"):
+for pkg in ("pydicom",):
     if importlib.util.find_spec(pkg) is not None:
         datas += collect_data_files(pkg)
+
+if importlib.util.find_spec("_gdcm") is not None:
+    datas += collect_data_files("_gdcm", includes=["**/*.xml"])
 
 hiddenimports = [
     "backend",
