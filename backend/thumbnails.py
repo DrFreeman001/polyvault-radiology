@@ -280,7 +280,7 @@ def _render_point_cloud_studio(
 ) -> Image.Image:
     ss = size * 2
     bg = _get_studio_backdrop(ss)
-    pc = parsed.point_cloud
+    pc = getattr(parsed, "point_cloud", None)
     if pc is None or len(pc["positions"]) == 0:
         return _render_vector_card(parsed, size)
 
@@ -368,9 +368,7 @@ def _render_vector_card(parsed: ParsedModel, size: int) -> Image.Image:
         font_sm = ImageFont.load_default()
 
     draw.text((cx, int(size * 0.77)), label, fill=(241, 245, 249, 255), anchor="mm", font=font_lg)
-    sub = "Paramétrique" if parsed.ext == ".scad" else "Catalogue CAO Natif"
-    if parsed.ext == ".scad" and parsed.extra_meta.get("parameters"):
-        sub = f"{len(parsed.extra_meta['parameters'])} paramètres OpenSCAD"
+    sub = "Série DICOM / Métadonnées" if parsed.family == "radiology_dicom" else "Imagerie Médicale"
     draw.text((cx, int(size * 0.86)), sub, fill=(148, 163, 184, 240), anchor="mm", font=font_sm)
     return bg.convert("RGB")
 
@@ -392,6 +390,7 @@ def generate_model_thumbnail(
         img = _render_embedded_composite(parsed.embedded_thumb_png, size)
 
     has_preview_tris = getattr(parsed, "preview_tris", None) is not None and len(parsed.preview_tris) > 0
+    pc = getattr(parsed, "point_cloud", None)
     if img is None and (has_preview_tris or (parsed.scene is not None and len(parsed.scene.geometry) > 0)):
         img = _render_mesh_studio(
             parsed,
@@ -399,7 +398,7 @@ def generate_model_thumbnail(
             max_tris=max_tris,
             ss_factor=1.5 if fast_save else 2.0,
         )
-    elif img is None and parsed.point_cloud is not None and len(parsed.point_cloud["positions"]) > 0:
+    elif img is None and pc is not None and len(pc["positions"]) > 0:
         img = _render_point_cloud_studio(parsed, size)
     elif img is None and parsed.embedded_thumb_png:
         img = _render_embedded_composite(parsed.embedded_thumb_png, size)
@@ -427,7 +426,8 @@ def generate_hover_sprite_webp(
 
     verts, faces, fcols = _prepare_scene_triangles(parsed)
     has_mesh = len(faces) > 0
-    has_pc = parsed.point_cloud is not None and len(parsed.point_cloud["positions"]) > 0
+    pc_extra = getattr(parsed, "point_cloud", None)
+    has_pc = pc_extra is not None and len(pc_extra["positions"]) > 0
     fallback_tile: Image.Image | None = None
 
     if not has_mesh and not has_pc:
@@ -466,7 +466,8 @@ def render_multiview_sheet_png(parsed: ParsedModel, size: int = 512) -> bytes:
 
     verts, faces, fcols = _prepare_scene_triangles(parsed)
     has_mesh = len(faces) > 0
-    has_pc = parsed.point_cloud is not None and len(parsed.point_cloud["positions"]) > 0
+    pc_extra = getattr(parsed, "point_cloud", None)
+    has_pc = pc_extra is not None and len(pc_extra["positions"]) > 0
     fallback_tile: Image.Image | None = None if (has_mesh or has_pc) else _render_vector_card(parsed, half)
 
     for (yaw, pitch), (ox, oy) in zip(angles, positions):

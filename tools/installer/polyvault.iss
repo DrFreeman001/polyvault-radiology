@@ -6,7 +6,7 @@
   #define AppName "PolyVault Radiology"
 #endif
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.0.1"
 #endif
 #ifndef OutputBaseName
   #define OutputBaseName "PolyVaultRadiology-" + AppVersion + "-setup"

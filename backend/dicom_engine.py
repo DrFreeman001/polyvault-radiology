@@ -370,6 +370,87 @@ def suppress_dental_metal_streaks(
     return cleaned
 
 
+def load_series_for_bulk_scan(
+    slice_file: Path,
+    *,
+    anonymize: bool = True,
+    max_slices: int = 64,
+) -> tuple[DicomSeriesInfo, np.ndarray]:
+    """Fast, low-RAM volume loader for Phase 2 bulk thumbnailing (4-probe grouping, strided Z, no LRU cache pollution)."""
+    fp = Path(slice_file).resolve()
+    if not fp.is_file():
+        raise FileNotFoundError(f"Fichier radiologique introuvable : {fp}")
+
+    cap = max(8, int(max_slices))
+    if is_nifti_nrrd_path(fp):
+        vol, spacing_mm, meta = load_nifti_or_nrrd(fp)
+        nz_full, ny_full, nx_full = (int(vol.shape[0]), int(vol.shape[1]), int(vol.shape[2]))
+        anon_id = str(meta["anon_id"])
+        modality = str(meta.get("modality", "NIFTI"))
+        matched = DicomSeriesInfo(
+            series_uid=anon_id,
+            study_uid=anon_id,
+            modality=modality,
+            series_description=f"{modality} 3D Volume ({nx_full}x{ny_full}x{nz_full})",
+            patient_label=anon_id,
+            anonymized=True,
+            slice_paths=[fp],
+            spacing_mm=spacing_mm,
+            shape_zyx=(nz_full, ny_full, nx_full),
+        )
+        if nz_full > cap:
+            idxs = np.unique(np.linspace(0, nz_full - 1, cap, dtype=np.int64))
+            vol = np.ascontiguousarray(vol[idxs])
+        return matched, vol
+
+    if fp.suffix.lower() in (".pano", ".rvg"):
+        series_list = _build_series_from_files([fp], anonymize=anonymize)
+        if not series_list:
+            raise ValueError(f"Fichier radiographique illisible : {fp.name}")
+        matched = series_list[0]
+        return matched, load_hu_volume(matched)
+
+    ds = pydicom.dcmread(str(fp), stop_before_pixels=True, force=True)
+    target_uid = str(getattr(ds, "SeriesInstanceUID", "") or fp.parent.name)
+    direct_dcms = [
+        p for p in fp.parent.iterdir()
+        if p.is_file() and p.suffix.lower() in (".dcm", ".dicom")
+    ]
+    series_list = group_dicom_dir_fast(direct_dcms, anonymize=anonymize)
+    matched = next((s for s in series_list if s.series_uid == target_uid), None)
+    if matched is None:
+        if series_list:
+            matched = series_list[0]
+        else:
+            raise ValueError(f"Aucune série DICOM lisible dans {fp.parent}")
+
+    nz_full = len(matched.slice_paths)
+    if nz_full > cap:
+        idx_set = set(np.linspace(0, nz_full - 1, cap, dtype=np.int64).tolist())
+        idx_set.add(nz_full // 2)
+        sub_paths = [matched.slice_paths[i] for i in sorted(idx_set)]
+        sub_series = DicomSeriesInfo(
+            series_uid=matched.series_uid,
+            study_uid=matched.study_uid,
+            modality=matched.modality,
+            series_description=matched.series_description,
+            patient_label=matched.patient_label,
+            anonymized=matched.anonymized,
+            slice_paths=sub_paths,
+            spacing_mm=matched.spacing_mm,
+            shape_zyx=matched.shape_zyx,
+        )
+        vol = load_hu_volume(sub_series)
+        if matched.shape_zyx[1] <= 0 or matched.shape_zyx[2] <= 0:
+            matched.shape_zyx = (nz_full, int(vol.shape[1]), int(vol.shape[2]))
+        return matched, vol
+
+    vol = load_hu_volume(matched)
+    if matched.shape_zyx[1] <= 0 or matched.shape_zyx[2] <= 0:
+        matched.shape_zyx = (nz_full, int(vol.shape[1]), int(vol.shape[2]))
+    return matched, vol
+
+
 def get_cached_series_from_file(
     slice_file: Path,
     *,
@@ -498,11 +579,14 @@ def _render_mpr_orthoslices_image(
         draw.rectangle((ox + 2, oy + 2, ox + half - 2, oy + half - 2), outline=(56, 189, 248))
         draw.text((ox + 8, oy + 6), label, fill=(56, 189, 248), font=font)
 
+    disp_nz = int(series.shape_zyx[0]) if series.shape_zyx[0] > 0 else nz
+    disp_ny = int(series.shape_zyx[1]) if series.shape_zyx[1] > 0 else ny
+    disp_nx = int(series.shape_zyx[2]) if series.shape_zyx[2] > 0 else nx
     mx, my = half + 12, half + 14
     info_lines = [
         f"Modality: {series.modality}",
         f"Patient: {series.patient_label}",
-        f"Volume: {nx}x{ny}x{nz}",
+        f"Volume: {disp_nx}x{disp_ny}x{disp_nz}",
         f"Voxel: {series.spacing_mm[2]:.2f}x{series.spacing_mm[1]:.2f}x{series.spacing_mm[0]:.2f} mm",
         f"WL/WW: {int(window_center)} / {int(window_width)} HU",
         f"HU range: {int(vol.min())} .. {int(vol.max())}",
@@ -518,11 +602,16 @@ def render_mpr_orthoslices_png_bytes(
     window_center: float = 800.0,
     window_width: float = 2500.0,
     size: int = 512,
+    *,
+    fast_save: bool = False,
 ) -> bytes:
     """Render a 2x2 MPR preview directly into PNG bytes."""
     im = _render_mpr_orthoslices_image(series, vol, window_center=window_center, window_width=window_width, size=size)
     buf = io.BytesIO()
-    im.save(buf, format="PNG", optimize=True)
+    if fast_save:
+        im.save(buf, format="PNG", compress_level=1)
+    else:
+        im.save(buf, format="PNG", optimize=True)
     return buf.getvalue()
 
 
@@ -790,7 +879,13 @@ def extract_dicom_isosurface_glb(
         raise ValueError("At least 2x2x2 voxels are required for 3D isosurface reconstruction")
 
     padded = np.pad(volume, pad_width=1, mode="constant", constant_values=-1000.0)
-    verts, faces, _, _ = marching_cubes(padded, level=float(threshold_hu), spacing=series.spacing_mm)
+    mc_step = max(1, math.ceil(max(volume.shape) / 180))
+    verts, faces, _, _ = marching_cubes(
+        padded,
+        level=float(threshold_hu),
+        spacing=series.spacing_mm,
+        step_size=mc_step,
+    )
     verts_xyz = verts[:, [2, 1, 0]]
     mesh = trimesh.Trimesh(vertices=verts_xyz, faces=faces, process=False)
     mesh.visual.face_colors = np.tile(np.array([235, 224, 200, 255], dtype=np.uint8), (len(faces), 1))

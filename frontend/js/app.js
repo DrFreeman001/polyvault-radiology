@@ -4501,15 +4501,15 @@ function initV25Features() {
         badge.textContent = t("v25_update_available", { ver: res.latest_version });
       } else if (res.ok) {
         badge.className = "v25-update-badge";
-        badge.textContent = t("v25_update_up_to_date", { ver: res.current_version || "1.0.0" });
+        badge.textContent = t("v25_update_up_to_date", { ver: res.current_version || "1.0.1" });
       } else {
         badge.className = "v25-update-badge";
-        badge.textContent = t("v25_update_offline", { ver: res.current_version || "1.0.0" });
+        badge.textContent = t("v25_update_offline", { ver: res.current_version || "1.0.1" });
       }
     } catch {
       badge.hidden = false;
       badge.className = "v25-update-badge";
-      badge.textContent = t("v25_update_offline", { ver: "1.0.0" });
+      badge.textContent = t("v25_update_offline", { ver: "1.0.1" });
     }
   });
 

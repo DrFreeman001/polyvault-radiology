@@ -240,3 +240,62 @@ def test_anatomy_preview_and_reveal_reject_path_traversal(tmp_path: Path) -> Non
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_non_pixel_dicom_metadata_file_generates_fallback_thumbnail_zero_error(tmp_path: Path) -> None:
+    import pydicom
+    from pydicom.dataset import FileDataset, FileMetaDataset
+    from pydicom.uid import ExplicitVRLittleEndian, generate_uid
+
+    scan_dir = tmp_path / "sr_exam"
+    scan_dir.mkdir()
+    sr_path = scan_dir / "report.dcm"
+    fm = FileMetaDataset()
+    fm.MediaStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.88.11"  # Basic Text SR
+    fm.MediaStorageSOPInstanceUID = generate_uid()
+    fm.TransferSyntaxUID = ExplicitVRLittleEndian
+    ds = FileDataset(str(sr_path), {}, file_meta=fm, preamble=b"\0" * 128)
+    ds.Modality = "SR"
+    ds.PatientName = "TEST^NONPIXEL"
+    ds.PatientID = "SR-001"
+    ds.StudyInstanceUID = generate_uid()
+    ds.SeriesInstanceUID = generate_uid()
+    ds.SOPInstanceUID = fm.MediaStorageSOPInstanceUID
+    pydicom.dcmwrite(str(sr_path), ds, enforce_file_format=True)
+
+    data_dir = tmp_path / "data"
+    db = LibraryDatabase(data_dir / "polyvault.db")
+    try:
+        scanner = ScanManager(db=db, data_dir=data_dir)
+        scanner.scan_sync([str(scan_dir)])
+        st = scanner.get_status()
+        assert st["errors_count"] == 0
+        items = db.query_models({"limit": 10})["items"]
+        assert len(items) == 1
+        assert items[0]["thumb_path"] and Path(items[0]["thumb_path"]).is_file()
+    finally:
+        db.close()
+
+
+def test_bulk_scan_cbct_skips_throwaway_mesh_and_highres_preview_glb_succeeds(tmp_path: Path) -> None:
+    from backend.parsers import parse_3d_file
+    from tests.test_dicom_engine import _write_synthetic_dental_cbct_series
+
+    cbct_dir = tmp_path / "cbct_bulk"
+    _write_synthetic_dental_cbct_series(cbct_dir, n_slices=72)
+    rep = sorted(cbct_dir.glob("*.dcm"))[36]
+
+    # bulk_scan=True must skip throwaway Marching Cubes mesh while keeping full slice count & MPR thumb
+    parsed_bulk = parse_3d_file(rep, cache_glb_path=None, bulk_scan=True)
+    assert parsed_bulk.scene is None
+    assert parsed_bulk.can_render_3d is True
+    assert parsed_bulk.embedded_thumb_png and parsed_bulk.embedded_thumb_png[:8] == b"\x89PNG\r\n\x1a\n"
+    assert parsed_bulk.extra_meta["dicom"]["slice_count"] == 72
+    assert parsed_bulk.dim_z > 0
+
+    # Interactive bulk_scan=False must build and export preview.glb cleanly
+    glb_out = tmp_path / "preview.glb"
+    parsed_full = parse_3d_file(rep, cache_glb_path=glb_out, bulk_scan=False)
+    assert parsed_full.scene is not None
+    assert parsed_full.face_count > 100
+    assert glb_out.is_file() and glb_out.read_bytes()[:4] == b"glTF"
