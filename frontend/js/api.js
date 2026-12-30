@@ -151,16 +151,20 @@ export const api = {
     requestJSON("/api/lifecycle/shutdown", { method: "POST", body: JSON.stringify({}) }),
 
   getDicomInfo: (id) => requestJSON(`/api/dicom/${id}/info`),
-  getDicomSliceUrl: (id, plane, index, wl, ww, roi = null) => {
+  getDicomSliceUrl: (id, plane, index, wl, ww, roi = null, { sharpness = 0, metalGuard = true } = {}) => {
     let url = `/api/dicom/${id}/slice?plane=${encodeURIComponent(plane)}&index=${encodeURIComponent(index)}&wl=${encodeURIComponent(wl)}&ww=${encodeURIComponent(ww)}`;
     if (roi) {
       url += `&roi=${encodeURIComponent(`${roi.x0},${roi.x1},${roi.y0},${roi.y1},${roi.z0},${roi.z1}`)}`;
+    }
+    const sharpVal = Math.max(0, Math.min(100, Number(sharpness) || 0));
+    if (sharpVal > 0) {
+      url += `&sharpness=${encodeURIComponent(sharpVal)}&metal_guard=${metalGuard ? "1" : "0"}`;
     }
     return url;
   },
   getDicomRaycastUrl: (
     id,
-    { mode = "composite", azimuth = 35, elevation = 20, wl = 300, ww = 1500, suppressMetal = false, roi = null, maxDim = 192 } = {}
+    { mode = "composite", azimuth = 35, elevation = 20, wl = 300, ww = 1500, suppressMetal = false, roi = null, maxDim = 192, sharpness = 0, metalGuard = true } = {}
   ) => {
     let url =
       `/api/dicom/${id}/raycast?mode=${encodeURIComponent(mode)}` +
@@ -169,6 +173,10 @@ export const api = {
       `&suppress_metal=${suppressMetal ? "1" : "0"}&max_dim=${encodeURIComponent(maxDim)}`;
     if (roi) {
       url += `&roi=${encodeURIComponent(`${roi.x0},${roi.x1},${roi.y0},${roi.y1},${roi.z0},${roi.z1}`)}`;
+    }
+    const sharpVal = Math.max(0, Math.min(100, Number(sharpness) || 0));
+    if (sharpVal > 0) {
+      url += `&sharpness=${encodeURIComponent(sharpVal)}&metal_guard=${metalGuard ? "1" : "0"}`;
     }
     return url;
   },

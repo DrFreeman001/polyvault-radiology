@@ -48,10 +48,14 @@ def compute_dynamic_window_presets(
 ) -> tuple[dict[str, dict[str, Any]], str]:
     """Return (presets, recommended_key), auto-computing percentile WL/WW presets for MRI or non-HU CBCT."""
     mod = str(series.modality or "").strip().upper()
-    v_min = float(vol.min())
+    finite_mask = np.isfinite(vol)
+    if not np.any(finite_mask):
+        return dict(WINDOW_PRESETS), "dental_bone"
+    finite_vals = vol[finite_mask]
+    v_min = float(finite_vals.min())
     is_mri_or_non_hu = (mod in ("MR", "PX", "IO", "DX", "CR", "OT")) or (v_min >= -50.0)
     if is_mri_or_non_hu:
-        p1, p50, p99 = [float(x) for x in np.percentile(vol, [1.0, 50.0, 99.5])]
+        p1, p50, p99 = [float(x) for x in np.percentile(finite_vals, [1.0, 50.0, 99.5])]
         span = max(10.0, p99 - p1)
         dyn: dict[str, dict[str, Any]] = {
             "mri_auto": {
@@ -78,7 +82,7 @@ def compute_dynamic_window_presets(
     return dict(WINDOW_PRESETS), "dental_bone"
 
 _VOLUME_CACHE_LOCK = threading.Lock()
-_VOLUME_LRU_CACHE: OrderedDict[tuple[str, str, int], tuple[DicomSeriesInfo, np.ndarray]] = OrderedDict()
+_VOLUME_LRU_CACHE: OrderedDict[tuple[Any, ...], tuple[DicomSeriesInfo, np.ndarray]] = OrderedDict()
 _VOLUME_CACHE_MAX = 2
 
 
@@ -93,13 +97,140 @@ class DicomSeriesInfo:
     slice_paths: list[Path] = field(default_factory=list)
     spacing_mm: tuple[float, float, float] = (1.0, 1.0, 1.0)  # (dz, dy, dx)
     shape_zyx: tuple[int, int, int] = (0, 0, 0)
+    photometric: str = "MONOCHROME2"
 
 
 def _safe_float(val: Any, default: float) -> float:
     try:
-        return float(val)
+        f = float(val)
+        return f if math.isfinite(f) else default
     except Exception:
         return default
+
+
+def _clamp_sharpness(strength: float) -> float:
+    try:
+        s = float(strength)
+        if not math.isfinite(s):
+            return 0.0
+        return float(np.clip(s, 0.0, 100.0))
+    except Exception:
+        return 0.0
+
+
+def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+    t = np.clip((x - edge0) / max(1e-6, edge1 - edge0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def apply_dental_slice_sharpness_f32(
+    norm_f32: np.ndarray,
+    strength: float = 65.0,
+    *,
+    noise_floor: float | None = None,
+    metal_threshold: float = 0.88,
+    metal_guard: bool = True,
+    spacing_yx: tuple[float, float] | None = None,
+) -> np.ndarray:
+    """Display-layer-only multi-scale anti-halo sharpness on pre-quantization float32 [0, 1].
+
+    Never mutates raw HU volumes: operates exclusively on windowed display slices.
+    - Non-finite sanitization before filtering (NaN/Inf safe)
+    - Optional anisotropic spacing_yx awareness for Gaussian sigmas and max-filter footprints
+    - Adaptive MAD noise-floor soft-thresholding + air/sinus lumen damping
+    - Redescending edge-clamped 3-scale Gaussian detail boost
+    - Optional near & wide metallic-gradient Mach-halo suppression around titanium implants/crowns
+    - Bounded smooth tanh anti-clipping headroom roll-off strictly within [0.0, 1.0]
+    """
+    raw = np.asarray(norm_f32, dtype=np.float32)
+    if not np.all(np.isfinite(raw)):
+        raw = np.nan_to_num(raw, nan=0.0, posinf=1.0, neginf=0.0)
+    src = np.clip(raw, 0.0, 1.0)
+    s_raw = _clamp_sharpness(strength)
+    if s_raw <= 0.0 or src.ndim != 2 or min(src.shape) < 5:
+        return src.copy()
+
+    fy, fx = 1.0, 1.0
+    if spacing_yx is not None and len(spacing_yx) == 2:
+        sy = _safe_float(spacing_yx[0], 0.0)
+        sx = _safe_float(spacing_yx[1], 0.0)
+        if sy > 1e-6 and sx > 1e-6:
+            s_ref = min(sy, sx)
+            fy = float(np.clip(s_ref / sy, 0.2, 2.5))
+            fx = float(np.clip(s_ref / sx, 0.2, 2.5))
+
+    def _sig(base: float) -> tuple[float, float]:
+        return (
+            float(np.clip(base * fy, 0.25, 16.0)),
+            float(np.clip(base * fx, 0.25, 16.0)),
+        )
+
+    g1 = ndimage.gaussian_filter(src, sigma=_sig(0.75), mode="nearest")
+    g2 = ndimage.gaussian_filter(src, sigma=_sig(2.2), mode="nearest")
+    g3 = ndimage.gaussian_filter(src, sigma=_sig(4.8), mode="nearest")
+
+    d1 = src - g1
+    d2 = g1 - g2
+    d3 = g2 - g3
+    ad1 = np.abs(d1)
+    ad2 = np.abs(d2)
+    ad3 = np.abs(d3)
+
+    if noise_floor is not None:
+        nf = _safe_float(noise_floor, 0.011)
+        tau = max(0.002, nf)
+    else:
+        valid = (src > 0.02) & (src < 0.98)
+        if int(np.count_nonzero(valid)) >= 24:
+            mad = float(np.median(ad1[valid]))
+            tau = float(np.clip(2.05 * 1.4826 * mad, 0.009, 0.044))
+        else:
+            tau = 0.011
+
+    w_n1 = _smoothstep(tau * 0.90, tau * 2.60, ad1)
+    w_n2 = _smoothstep(tau * 0.55, tau * 1.70, ad2)
+    w_n3 = _smoothstep(tau * 0.40, tau * 1.35, ad3)
+    w_lumen = 0.12 + 0.88 * _smoothstep(0.03, 0.13, g2)
+
+    c_d1 = (d1 * w_n1 * w_lumen) / (1.0 + (ad1 * ad1) / (0.105 * 0.105))
+    c_d2 = (d2 * w_n2) / (1.0 + (ad2 * ad2) / (0.145 * 0.145))
+    c_d3 = (d3 * w_n3) / (1.0 + (ad3 * ad3) / (0.185 * 0.185))
+
+    if metal_guard:
+        m_lo = float(np.clip(_safe_float(metal_threshold, 0.88), 0.5, 0.99))
+        m_hi = min(0.995, m_lo + 0.08)
+        k_y = max(3, min(15, (int(round(7.0 * fy)) // 2) * 2 + 1))
+        k_x = max(3, min(15, (int(round(7.0 * fx)) // 2) * 2 + 1))
+        max_near = ndimage.maximum_filter(src, size=(k_y, k_x), mode="nearest")
+        max_wide = ndimage.maximum_filter(max_near, size=(k_y, k_x), mode="nearest")
+
+        mf_near = _smoothstep(m_lo, m_hi, max_near) * _smoothstep(0.24, 0.54, max_near - src)
+        mf_wide = _smoothstep(m_lo, m_hi, max_wide) * _smoothstep(0.24, 0.54, max_wide - src)
+        mf_pos = _smoothstep(m_lo, m_hi, src)
+
+        c_d1 = np.where(c_d1 < 0.0, c_d1 * (1.0 - 0.96 * mf_near), c_d1 * (1.0 - 0.55 * mf_pos))
+        c_d2 = np.where(
+            c_d2 < 0.0,
+            c_d2 * (1.0 - np.maximum(mf_near, 0.92 * mf_wide)),
+            c_d2 * (1.0 - 0.70 * mf_pos),
+        )
+        c_d3 = np.where(c_d3 < 0.0, c_d3 * (1.0 - np.maximum(mf_near, mf_wide)), c_d3)
+
+    s = s_raw / 100.0
+    s_eff = s * (0.76 + 0.24 * s)
+    delta = (1.25 * c_d1 + 1.70 * c_d2 + 0.48 * c_d3) * s_eff
+
+    # Bounded smooth anti-clipping headroom roll-off: strictly stays within [0.0, 1.0]
+    pos_room = np.maximum(0.0, 1.0 - src)
+    neg_room = np.maximum(0.0, src)
+    room = np.where(delta >= 0.0, pos_room, neg_room)
+    delta_safe = np.where(
+        room > 1e-6,
+        room * np.tanh(delta / np.maximum(room, 1e-6)),
+        0.0,
+    )
+    out = np.clip(src + delta_safe, 0.0, 1.0)
+    return out.astype(np.float32, copy=False)
 
 
 def _scrub_phi_desc(text: str, raw_name: str, raw_id: str) -> str:
@@ -113,6 +244,11 @@ def _scrub_phi_desc(text: str, raw_name: str, raw_id: str) -> str:
     return re.sub(r"\s{2,}", " ", out).strip(" -_/")
 
 
+def _fallback_series_uid(fp: Path) -> str:
+    digest = hashlib.sha256(str(fp.resolve()).encode("utf-8", "replace")).hexdigest()[:16]
+    return f"NOUID-{digest}"
+
+
 def _build_series_from_files(file_paths: list[Path], anonymize: bool = True) -> list[DicomSeriesInfo]:
     grouped: dict[str, list[tuple[float, int, Path, pydicom.Dataset]]] = {}
     for fp in file_paths:
@@ -122,10 +258,10 @@ def _build_series_from_files(file_paths: list[Path], anonymize: bool = True) -> 
             ds = pydicom.dcmread(str(fp), stop_before_pixels=True, force=True)
         except Exception:
             continue
-        suid = str(getattr(ds, "SeriesInstanceUID", "") or fp.stem)
+        suid = str(getattr(ds, "SeriesInstanceUID", "") or _fallback_series_uid(fp))
         # Single-frame 2D radiographs (.pano / .rvg) stay distinct per file
         if fp.suffix.lower() in (".pano", ".rvg"):
-            suid = str(getattr(ds, "SOPInstanceUID", "") or suid or fp.name)
+            suid = str(getattr(ds, "SOPInstanceUID", "") or suid)
         ipp = getattr(ds, "ImagePositionPatient", None)
         z_pos = _safe_float(ipp[2], 0.0) if (ipp is not None and len(ipp) >= 3) else 0.0
         inst_num = int(_safe_float(getattr(ds, "InstanceNumber", 0), 0.0))
@@ -158,6 +294,7 @@ def _build_series_from_files(file_paths: list[Path], anonymize: bool = True) -> 
 
         rows = int(_safe_float(getattr(ref_ds, "Rows", 0), 0))
         cols = int(_safe_float(getattr(ref_ds, "Columns", 0), 0))
+        photometric = str(getattr(ref_ds, "PhotometricInterpretation", "MONOCHROME2") or "MONOCHROME2").strip().upper()
         series_list.append(
             DicomSeriesInfo(
                 series_uid=suid,
@@ -169,6 +306,7 @@ def _build_series_from_files(file_paths: list[Path], anonymize: bool = True) -> 
                 slice_paths=[e[2] for e in entries],
                 spacing_mm=(round(dz, 4), round(dy, 4), round(dx, 4)),
                 shape_zyx=(len(entries), rows, cols),
+                photometric=photometric,
             )
         )
     return series_list
@@ -245,6 +383,7 @@ def group_dicom_dir_fast(dcm_files: list[Path], anonymize: bool = True) -> list[
     else:
         dz = _safe_float(getattr(ref_ds, "SliceThickness", 1.0), 1.0)
 
+    photometric = str(getattr(ref_ds, "PhotometricInterpretation", "MONOCHROME2") or "MONOCHROME2").strip().upper()
     return [
         DicomSeriesInfo(
             series_uid=ref_suid,
@@ -256,6 +395,7 @@ def group_dicom_dir_fast(dcm_files: list[Path], anonymize: bool = True) -> list[
             slice_paths=ordered_paths,
             spacing_mm=(round(dz, 4), round(dy, 4), round(dx, 4)),
             shape_zyx=(len(ordered_paths), ref_sig[1], ref_sig[2]),
+            photometric=photometric,
         )
     ]
 
@@ -379,7 +519,7 @@ def load_series_for_bulk_scan(
     """Fast, low-RAM volume loader for Phase 2 bulk thumbnailing (4-probe grouping, strided Z, no LRU cache pollution)."""
     fp = Path(slice_file).resolve()
     if not fp.is_file():
-        raise FileNotFoundError(f"Fichier radiologique introuvable : {fp}")
+        raise FileNotFoundError("Radiology file not found")
 
     cap = max(8, int(max_slices))
     if is_nifti_nrrd_path(fp):
@@ -406,23 +546,26 @@ def load_series_for_bulk_scan(
     if fp.suffix.lower() in (".pano", ".rvg"):
         series_list = _build_series_from_files([fp], anonymize=anonymize)
         if not series_list:
-            raise ValueError(f"Fichier radiographique illisible : {fp.name}")
+            raise ValueError("Unreadable radiograph file")
         matched = series_list[0]
         return matched, load_hu_volume(matched)
 
     ds = pydicom.dcmread(str(fp), stop_before_pixels=True, force=True)
-    target_uid = str(getattr(ds, "SeriesInstanceUID", "") or fp.parent.name)
+    target_uid = str(getattr(ds, "SeriesInstanceUID", "") or _fallback_series_uid(fp))
     direct_dcms = [
         p for p in fp.parent.iterdir()
         if p.is_file() and p.suffix.lower() in (".dcm", ".dicom")
     ]
-    series_list = group_dicom_dir_fast(direct_dcms, anonymize=anonymize)
-    matched = next((s for s in series_list if s.series_uid == target_uid), None)
+    series_list = _build_series_from_files(direct_dcms, anonymize=anonymize)
+    matched = next(
+        (
+            s for s in series_list
+            if s.series_uid == target_uid and any(p.resolve() == fp for p in s.slice_paths)
+        ),
+        None,
+    )
     if matched is None:
-        if series_list:
-            matched = series_list[0]
-        else:
-            raise ValueError(f"Aucune série DICOM lisible dans {fp.parent}")
+        raise ValueError("DICOM series lookup failed")
 
     nz_full = len(matched.slice_paths)
     if nz_full > cap:
@@ -439,6 +582,7 @@ def load_series_for_bulk_scan(
             slice_paths=sub_paths,
             spacing_mm=matched.spacing_mm,
             shape_zyx=matched.shape_zyx,
+            photometric=matched.photometric,
         )
         vol = load_hu_volume(sub_series)
         if matched.shape_zyx[1] <= 0 or matched.shape_zyx[2] <= 0:
@@ -459,11 +603,11 @@ def get_cached_series_from_file(
     """Resolve the full DICOM series (or NIfTI/NRRD 3D volume) and return (DicomSeriesInfo, volume) via 2-entry LRU cache."""
     fp = Path(slice_file).resolve()
     if not fp.is_file():
-        raise FileNotFoundError(f"Fichier radiologique introuvable : {fp}")
+        raise FileNotFoundError("Radiology file not found")
 
     if is_nifti_nrrd_path(fp):
         st = fp.stat()
-        cache_key = (str(fp.parent), fp.name, int(st.st_size))
+        cache_key: tuple[Any, ...] = (str(fp.parent), fp.name, int(st.st_size), int(st.st_mtime_ns), bool(anonymize))
         with _VOLUME_CACHE_LOCK:
             cached = _VOLUME_LRU_CACHE.get(cache_key)
             if cached is not None:
@@ -493,19 +637,37 @@ def get_cached_series_from_file(
 
     ds = pydicom.dcmread(str(fp), stop_before_pixels=True, force=True)
     if fp.suffix.lower() in (".pano", ".rvg"):
-        target_uid = str(getattr(ds, "SOPInstanceUID", "") or getattr(ds, "SeriesInstanceUID", "") or fp.name)
+        target_uid = str(getattr(ds, "SOPInstanceUID", "") or getattr(ds, "SeriesInstanceUID", "") or _fallback_series_uid(fp))
         series_list = _build_series_from_files([fp], anonymize=anonymize)
     else:
-        target_uid = str(getattr(ds, "SeriesInstanceUID", "") or fp.parent.name)
+        target_uid = str(getattr(ds, "SeriesInstanceUID", "") or _fallback_series_uid(fp))
         series_list = group_dicom_dir_shallow(fp.parent, anonymize=anonymize)
-    matched = next((s for s in series_list if s.series_uid == target_uid), None)
+    matched = next(
+        (
+            s for s in series_list
+            if s.series_uid == target_uid and any(p.resolve() == fp for p in s.slice_paths)
+        ),
+        None,
+    )
     if matched is None:
-        if series_list:
-            matched = series_list[0]
-        else:
-            raise ValueError(f"Aucune série DICOM lisible dans {fp.parent}")
+        raise ValueError("DICOM series lookup failed")
 
-    cache_key = (str(fp.parent), matched.series_uid, len(matched.slice_paths))
+    member_sig: list[tuple[str, int, int]] = []
+    for sp in matched.slice_paths:
+        sp_res = sp.resolve()
+        st_m = sp_res.stat()
+        member_sig.append((str(sp_res), int(st_m.st_mtime_ns), int(st_m.st_size)))
+    member_hash = hashlib.blake2b(
+        repr(member_sig).encode("utf-8", errors="ignore"),
+        digest_size=16,
+    ).hexdigest()
+    cache_key = (
+        str(fp.parent),
+        matched.series_uid,
+        len(matched.slice_paths),
+        member_hash,
+        bool(anonymize),
+    )
     with _VOLUME_CACHE_LOCK:
         cached = _VOLUME_LRU_CACHE.get(cache_key)
         if cached is not None:
@@ -521,11 +683,35 @@ def get_cached_series_from_file(
     return matched, vol
 
 
-def _apply_hu_window(slice_2d: np.ndarray, wl: float, ww: float) -> Image.Image:
-    low = wl - ww * 0.5
-    high = wl + ww * 0.5
-    norm = np.clip((slice_2d - low) / max(high - low, 1e-4), 0.0, 1.0)
-    u8 = (norm * 255.0).astype(np.uint8)
+def _apply_hu_window(
+    slice_2d: np.ndarray,
+    wl: float,
+    ww: float,
+    *,
+    sharpness: float = 0.0,
+    metal_guard: bool = True,
+    spacing_yx: tuple[float, float] | None = None,
+    invert: bool = False,
+) -> Image.Image:
+    wl_s = _safe_float(wl, 800.0)
+    ww_s = max(_safe_float(ww, 2500.0), 1e-4)
+    low = wl_s - ww_s * 0.5
+    high = wl_s + ww_s * 0.5
+    arr = np.asarray(slice_2d, dtype=np.float32)
+    if not np.all(np.isfinite(arr)):
+        arr = np.nan_to_num(arr, nan=low, posinf=high, neginf=low)
+    norm = np.clip((arr - low) / max(high - low, 1e-4), 0.0, 1.0)
+    if invert:
+        norm = (1.0 - norm).astype(np.float32, copy=False)
+    sharp = _clamp_sharpness(sharpness)
+    if sharp > 0.0:
+        norm = apply_dental_slice_sharpness_f32(
+            norm,
+            strength=sharp,
+            metal_guard=metal_guard,
+            spacing_yx=spacing_yx,
+        )
+    u8 = np.rint(np.clip(norm, 0.0, 1.0) * 255.0).astype(np.uint8)
     return Image.fromarray(u8, mode="L").convert("RGB")
 
 
@@ -535,8 +721,15 @@ def _render_mpr_orthoslices_image(
     window_center: float = 800.0,
     window_width: float = 2500.0,
     size: int = 512,
+    *,
+    sharpness: float = 0.0,
+    metal_guard: bool = True,
 ) -> Image.Image:
+    window_center = _safe_float(window_center, 800.0)
+    window_width = max(1.0, _safe_float(window_width, 2500.0))
     nz, ny, nx = vol.shape
+    dz, dy, dx = series.spacing_mm
+    is_mono1 = str(getattr(series, "photometric", "MONOCHROME2")).upper() == "MONOCHROME1"
     canvas = Image.new("RGB", (size, size), (10, 13, 22))
     draw = ImageDraw.Draw(canvas)
     try:
@@ -546,7 +739,15 @@ def _render_mpr_orthoslices_image(
 
     # Dedicated widescreen clinical card for 2D Panoramic (.pano / PX) & Intra-Oral (.rvg / IO) radiographs
     if nz == 1:
-        im2d = _apply_hu_window(vol[0, :, :], window_center, window_width)
+        im2d = _apply_hu_window(
+            vol[0, :, :],
+            window_center,
+            window_width,
+            sharpness=sharpness,
+            metal_guard=metal_guard,
+            spacing_yx=(dy, dx),
+            invert=is_mono1,
+        )
         box_w = size - 16
         box_h = int(size * 0.74)
         aspect = max(nx, 1) / max(ny, 1)
@@ -566,9 +767,33 @@ def _render_mpr_orthoslices_image(
         draw.text((14, info_y + 24), f"Resolution: {nx}x{ny} px · WL/WW: {int(window_center)} / {int(window_width)}", fill=(226, 232, 240), font=font)
         return canvas
 
-    axial = _apply_hu_window(vol[nz // 2, :, :], window_center, window_width)
-    coronal = _apply_hu_window(vol[:, ny // 2, :][::-1, :], window_center, window_width)
-    sagittal = _apply_hu_window(vol[:, :, nx // 2][::-1, :], window_center, window_width)
+    axial = _apply_hu_window(
+        vol[nz // 2, :, :],
+        window_center,
+        window_width,
+        sharpness=sharpness,
+        metal_guard=metal_guard,
+        spacing_yx=(dy, dx),
+        invert=is_mono1,
+    )
+    coronal = _apply_hu_window(
+        vol[:, ny // 2, :][::-1, :],
+        window_center,
+        window_width,
+        sharpness=sharpness,
+        metal_guard=metal_guard,
+        spacing_yx=(dz, dx),
+        invert=is_mono1,
+    )
+    sagittal = _apply_hu_window(
+        vol[:, :, nx // 2][::-1, :],
+        window_center,
+        window_width,
+        sharpness=sharpness,
+        metal_guard=metal_guard,
+        spacing_yx=(dz, dy),
+        invert=is_mono1,
+    )
 
     half = size // 2
 
@@ -582,6 +807,9 @@ def _render_mpr_orthoslices_image(
     disp_nz = int(series.shape_zyx[0]) if series.shape_zyx[0] > 0 else nz
     disp_ny = int(series.shape_zyx[1]) if series.shape_zyx[1] > 0 else ny
     disp_nx = int(series.shape_zyx[2]) if series.shape_zyx[2] > 0 else nx
+    finite_vol = vol[np.isfinite(vol)]
+    hu_min_disp = int(finite_vol.min()) if finite_vol.size else 0
+    hu_max_disp = int(finite_vol.max()) if finite_vol.size else 0
     mx, my = half + 12, half + 14
     info_lines = [
         f"Modality: {series.modality}",
@@ -589,7 +817,7 @@ def _render_mpr_orthoslices_image(
         f"Volume: {disp_nx}x{disp_ny}x{disp_nz}",
         f"Voxel: {series.spacing_mm[2]:.2f}x{series.spacing_mm[1]:.2f}x{series.spacing_mm[0]:.2f} mm",
         f"WL/WW: {int(window_center)} / {int(window_width)} HU",
-        f"HU range: {int(vol.min())} .. {int(vol.max())}",
+        f"HU range: {hu_min_disp} .. {hu_max_disp}",
     ]
     for i, line in enumerate(info_lines):
         draw.text((mx, my + i * 24), line, fill=(226, 232, 240), font=font)
@@ -604,9 +832,19 @@ def render_mpr_orthoslices_png_bytes(
     size: int = 512,
     *,
     fast_save: bool = False,
+    sharpness: float = 0.0,
+    metal_guard: bool = True,
 ) -> bytes:
     """Render a 2x2 MPR preview directly into PNG bytes."""
-    im = _render_mpr_orthoslices_image(series, vol, window_center=window_center, window_width=window_width, size=size)
+    im = _render_mpr_orthoslices_image(
+        series,
+        vol,
+        window_center=window_center,
+        window_width=window_width,
+        size=size,
+        sharpness=sharpness,
+        metal_guard=metal_guard,
+    )
     buf = io.BytesIO()
     if fast_save:
         im.save(buf, format="PNG", compress_level=1)
@@ -621,10 +859,21 @@ def render_mpr_orthoslices_png(
     window_center: float = 800.0,
     window_width: float = 2500.0,
     size: int = 512,
+    *,
+    sharpness: float = 0.0,
+    metal_guard: bool = True,
 ) -> Path:
     """Render a 2x2 MPR (Axial, Coronal, Sagittal + HU metadata) PNG preview."""
     vol = load_hu_volume(series)
-    canvas = _render_mpr_orthoslices_image(series, vol, window_center=window_center, window_width=window_width, size=size)
+    canvas = _render_mpr_orthoslices_image(
+        series,
+        vol,
+        window_center=window_center,
+        window_width=window_width,
+        size=size,
+        sharpness=sharpness,
+        metal_guard=metal_guard,
+    )
     out_png.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(out_png, format="PNG", optimize=True)
     return out_png
@@ -640,8 +889,12 @@ def render_single_mpr_slice_png_bytes(
     ww: float = 2500.0,
     size: int = 360,
     roi: dict[str, Any] | None = None,
+    sharpness: float = 0.0,
+    metal_guard: bool = True,
 ) -> bytes:
     """Render a single calibrated Axial/Coronal/Sagittal MPR slice preserving physical mm aspect ratio."""
+    wl = _safe_float(wl, 800.0)
+    ww = max(1.0, _safe_float(ww, 2500.0))
     nz, ny, nx = vol.shape
     dz, dy, dx = series.spacing_mm
     p = str(plane or "axial").strip().lower()
@@ -650,19 +903,31 @@ def render_single_mpr_slice_png_bytes(
         idx = (ny // 2) if index is None else max(0, min(ny - 1, int(index)))
         sl = vol[:, idx, :][::-1, :]
         phys_w, phys_h = max(nx * dx, 1e-3), max(nz * dz, 1e-3)
+        spacing_yx = (dz, dx)
         label = f"Coronal Y {idx + 1}/{ny}"
     elif p == "sagittal":
         idx = (nx // 2) if index is None else max(0, min(nx - 1, int(index)))
         sl = vol[:, :, idx][::-1, :]
         phys_w, phys_h = max(ny * dy, 1e-3), max(nz * dz, 1e-3)
+        spacing_yx = (dz, dy)
         label = f"Sagittal X {idx + 1}/{nx}"
     else:
         idx = (nz // 2) if index is None else max(0, min(nz - 1, int(index)))
         sl = vol[idx, :, :]
         phys_w, phys_h = max(nx * dx, 1e-3), max(ny * dy, 1e-3)
+        spacing_yx = (dy, dx)
         label = f"Axial Z {idx + 1}/{nz}"
 
-    im = _apply_hu_window(sl, wl, ww)
+    is_mono1 = str(getattr(series, "photometric", "MONOCHROME2")).upper() == "MONOCHROME1"
+    im = _apply_hu_window(
+        sl,
+        wl,
+        ww,
+        sharpness=sharpness,
+        metal_guard=metal_guard,
+        spacing_yx=spacing_yx,
+        invert=is_mono1,
+    )
     aspect = phys_w / phys_h
     pad = 8
     inner = max(64, int(size) - pad * 2)
@@ -716,6 +981,8 @@ def render_volume_raycast_png(
     roi: dict[str, Any] | None = None,
     suppress_metal: bool = False,
     max_dim: int = 192,
+    sharpness: float = 0.0,
+    metal_guard: bool = True,
 ) -> bytes:
     """Fast orthographic 3D volume raycaster supporting 'mip' and translucent 'composite' PNG previews (<250 ms)."""
     series, vol = get_cached_series_from_file(Path(file_path), anonymize=True)
@@ -727,14 +994,27 @@ def render_volume_raycast_png(
     mode_norm = str(mode or "composite").strip().lower()
     if mode_norm not in ("mip", "composite"):
         mode_norm = "composite"
+    sharp = _clamp_sharpness(sharpness)
 
     nz, ny, nx = vol.shape
-    low = float(wl) - float(ww) * 0.5
-    inv_span = 1.0 / max(float(ww), 1e-4)
+    wl_s = _safe_float(wl, 300.0)
+    ww_s = max(_safe_float(ww, 1500.0), 1e-4)
+    low = wl_s - ww_s * 0.5
+    inv_span = 1.0 / ww_s
+    is_mono1 = str(getattr(series, "photometric", "MONOCHROME2")).upper() == "MONOCHROME1"
 
     # Graceful fallback for single-slice 2D radiographs (.pano / .rvg)
     if nz <= 1:
-        im2d = _apply_hu_window(vol[0, :, :], wl, ww)
+        _, dy2, dx2 = series.spacing_mm
+        im2d = _apply_hu_window(
+            vol[0, :, :],
+            wl_s,
+            ww_s,
+            sharpness=sharp,
+            metal_guard=metal_guard,
+            spacing_yx=(dy2, dx2),
+            invert=is_mono1,
+        )
         im_fit = im2d.resize((out_dim, out_dim), Image.Resampling.BILINEAR)
         draw = ImageDraw.Draw(im_fit)
         draw.rectangle((0, 0, out_dim - 1, out_dim - 1), outline=(56, 189, 248))
@@ -750,12 +1030,19 @@ def render_volume_raycast_png(
     sz = max(1, nz // (work_hw * 2))
     sy = max(1, ny // (work_hw * 2))
     sx = max(1, nx // (work_hw * 2))
-    vol_sub = np.ascontiguousarray(vol[::sz, ::sy, ::sx], dtype=np.float32)
+    vol_sub = np.array(vol[::sz, ::sy, ::sx], dtype=np.float32, copy=True)
+    if not np.all(np.isfinite(vol_sub)):
+        vol_sub = np.nan_to_num(vol_sub, nan=low, posinf=float(wl_s + ww_s * 0.5), neginf=low)
+    vol_norm = np.clip((vol_sub - low) * inv_span, 0.0, 1.0).astype(np.float32, copy=False)
+    if is_mono1:
+        vol_norm = (1.0 - vol_norm).astype(np.float32, copy=False)
     dz_s, dy_s, dx_s = dz * sz, dy * sy, dx * sx
-    snz, sny, snx = vol_sub.shape
+    snz, sny, snx = vol_norm.shape
 
-    az = math.radians(float(azimuth_deg))
-    el = math.radians(float(elevation_deg))
+    az_deg = _safe_float(azimuth_deg, 35.0)
+    el_deg = _safe_float(elevation_deg, 20.0)
+    az = math.radians(az_deg)
+    el = math.radians(el_deg)
     cos_az, sin_az = math.cos(az), math.sin(az)
     cos_el, sin_el = math.cos(el), math.sin(el)
 
@@ -781,25 +1068,28 @@ def render_volume_raycast_png(
     center_out = np.array([(work_d - 1) * 0.5, (work_hw - 1) * 0.5, (work_hw - 1) * 0.5], dtype=np.float64)
     offset = center_in - mat @ center_out
 
-    cval = float(low - 500.0)
     sampled = ndimage.affine_transform(
-        vol_sub,
+        vol_norm,
         matrix=mat,
         offset=offset,
         output_shape=(work_d, work_hw, work_hw),
         order=1,
         mode="constant",
-        cval=cval,
+        cval=0.0,
     )
+    if not np.all(np.isfinite(sampled)):
+        sampled = np.nan_to_num(sampled, nan=0.0, posinf=1.0, neginf=0.0)
 
     if mode_norm == "mip":
-        proj = np.max(sampled, axis=0)
-        t = np.clip((proj - low) * inv_span, 0.0, 1.0)
+        t = np.clip(np.max(sampled, axis=0), 0.0, 1.0).astype(np.float32)
+        if sharp > 0.0:
+            t = apply_dental_slice_sharpness_f32(t, strength=sharp, metal_guard=metal_guard)
+        t = np.nan_to_num(t, nan=0.0, posinf=1.0, neginf=0.0)
         bg = np.array([10.0, 13.0, 22.0], dtype=np.float32)
         rgb = np.empty((work_hw, work_hw, 3), dtype=np.uint8)
-        rgb[..., 0] = np.clip(bg[0] + t * (245.0 - bg[0]), 0, 255).astype(np.uint8)
-        rgb[..., 1] = np.clip(bg[1] + t * (248.0 - bg[1]), 0, 255).astype(np.uint8)
-        rgb[..., 2] = np.clip(bg[2] + np.minimum(1.0, t * 1.06) * (255.0 - bg[2]), 0, 255).astype(np.uint8)
+        rgb[..., 0] = np.rint(np.clip(bg[0] + t * (245.0 - bg[0]), 0.0, 255.0)).astype(np.uint8)
+        rgb[..., 1] = np.rint(np.clip(bg[1] + t * (248.0 - bg[1]), 0.0, 255.0)).astype(np.uint8)
+        rgb[..., 2] = np.rint(np.clip(bg[2] + np.minimum(1.0, t * 1.06) * (255.0 - bg[2]), 0.0, 255.0)).astype(np.uint8)
     else:
         acc_r = np.zeros((work_hw, work_hw), dtype=np.float32)
         acc_g = np.zeros((work_hw, work_hw), dtype=np.float32)
@@ -810,7 +1100,7 @@ def render_volume_raycast_png(
         for k in range(work_d):
             if float(trans.max()) < 0.015:
                 break
-            t = np.clip((sampled[k] - low) * inv_span, 0.0, 1.0)
+            t = np.clip(sampled[k], 0.0, 1.0)
             active = t > 0.06
             if not np.any(active):
                 continue
@@ -838,10 +1128,21 @@ def render_volume_raycast_png(
             acc_b += w * cb
             trans *= 1.0 - alpha
 
+        r_f = np.clip(np.nan_to_num(acc_r + trans * (10.0 / 255.0), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0).astype(np.float32)
+        g_f = np.clip(np.nan_to_num(acc_g + trans * (13.0 / 255.0), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0).astype(np.float32)
+        b_f = np.clip(np.nan_to_num(acc_b + trans * (22.0 / 255.0), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0).astype(np.float32)
+        if sharp > 0.0:
+            lum = (0.299 * r_f + 0.587 * g_f + 0.114 * b_f).astype(np.float32)
+            lum_sharp = apply_dental_slice_sharpness_f32(lum, strength=sharp, metal_guard=metal_guard)
+            diff = lum_sharp - lum
+            r_f = np.clip(r_f + diff, 0.0, 1.0)
+            g_f = np.clip(g_f + diff, 0.0, 1.0)
+            b_f = np.clip(b_f + diff, 0.0, 1.0)
+
         rgb = np.empty((work_hw, work_hw, 3), dtype=np.uint8)
-        rgb[..., 0] = np.clip(acc_r * 255.0 + trans * 10.0, 0, 255).astype(np.uint8)
-        rgb[..., 1] = np.clip(acc_g * 255.0 + trans * 13.0, 0, 255).astype(np.uint8)
-        rgb[..., 2] = np.clip(acc_b * 255.0 + trans * 22.0, 0, 255).astype(np.uint8)
+        rgb[..., 0] = np.rint(np.nan_to_num(r_f, nan=0.0, posinf=1.0, neginf=0.0) * 255.0).astype(np.uint8)
+        rgb[..., 1] = np.rint(np.nan_to_num(g_f, nan=0.0, posinf=1.0, neginf=0.0) * 255.0).astype(np.uint8)
+        rgb[..., 2] = np.rint(np.nan_to_num(b_f, nan=0.0, posinf=1.0, neginf=0.0) * 255.0).astype(np.uint8)
 
     im = Image.fromarray(rgb, mode="RGB")
     if work_hw != out_dim:
@@ -854,7 +1155,7 @@ def render_volume_raycast_png(
         font = ImageFont.load_default()
     draw.rectangle((0, 0, out_dim - 1, out_dim - 1), outline=(56, 189, 248))
     tag = "3D MIP" if mode_norm == "mip" else "3D Composite"
-    draw.text((6, 5), f"{tag} · Az {int(round(azimuth_deg))}° El {int(round(elevation_deg))}°", fill=(56, 189, 248), font=font)
+    draw.text((6, 5), f"{tag} · Az {int(round(az_deg))}° El {int(round(el_deg))}°", fill=(56, 189, 248), font=font)
 
     buf = io.BytesIO()
     im.save(buf, format="PNG")
@@ -926,10 +1227,18 @@ def export_webgl_volume_brick(
             wl = float(presets[rec_key]["wl"])
         if ww is None:
             ww = float(presets[rec_key]["ww"])
+    wl_s = _safe_float(wl, 300.0)
+    ww_s = max(_safe_float(ww, 1500.0), 1e-4)
+    low = wl_s - ww_s * 0.5
+    high = wl_s + ww_s * 0.5
 
     cap_dim = max(4, min(128, int(max_dim)))
     nz, ny, nx = (int(vol.shape[0]), int(vol.shape[1]), int(vol.shape[2]))
     dz, dy, dx = (max(float(s), 1e-4) for s in series.spacing_mm)
+
+    vol_f32 = np.array(vol, dtype=np.float32, copy=True)
+    if not np.all(np.isfinite(vol_f32)):
+        vol_f32 = np.nan_to_num(vol_f32, nan=low, posinf=high, neginf=low)
 
     longest = max(nz, ny, nx, 1)
     if longest > cap_dim:
@@ -938,7 +1247,7 @@ def export_webgl_volume_brick(
         ty = max(1, min(cap_dim, int(round(ny * scale))))
         tx = max(1, min(cap_dim, int(round(nx * scale))))
         vol_res = ndimage.zoom(
-            np.asarray(vol, dtype=np.float32),
+            vol_f32,
             (tz / float(nz), ty / float(ny), tx / float(nx)),
             order=1,
         )
@@ -946,14 +1255,16 @@ def export_webgl_volume_brick(
         sy_mm = dy * (ny / float(vol_res.shape[1]))
         sx_mm = dx * (nx / float(vol_res.shape[2]))
     else:
-        vol_res = np.asarray(vol, dtype=np.float32)
+        vol_res = vol_f32
         sz_mm, sy_mm, sx_mm = dz, dy, dx
 
     nz_out, ny_out, nx_out = (int(vol_res.shape[0]), int(vol_res.shape[1]), int(vol_res.shape[2]))
-    low = float(wl) - float(ww) * 0.5
-    high = float(wl) + float(ww) * 0.5
+    if not np.all(np.isfinite(vol_res)):
+        vol_res = np.nan_to_num(vol_res, nan=low, posinf=high, neginf=low)
     norm = np.clip((vol_res - low) / max(high - low, 1e-4), 0.0, 1.0)
-    u8 = np.ascontiguousarray((norm * 255.0).astype(np.uint8))
+    if str(getattr(series, "photometric", "MONOCHROME2")).upper() == "MONOCHROME1":
+        norm = 1.0 - norm
+    u8 = np.ascontiguousarray(np.rint(norm * 255.0).astype(np.uint8))
 
     header = b"PV3V" + struct.pack(
         "<IIIfff",
@@ -971,8 +1282,8 @@ def export_webgl_volume_brick(
         "dims_xyz": [nx_out, ny_out, nz_out],
         "shape_zyx": [nz_out, ny_out, nx_out],
         "spacing_mm_xyz": [round(float(sx_mm), 4), round(float(sy_mm), 4), round(float(sz_mm), 4)],
-        "wl": round(float(wl), 1),
-        "ww": round(float(ww), 1),
+        "wl": round(float(wl_s), 1),
+        "ww": round(float(ww_s), 1),
         "byte_length": len(payload),
         "modality": series.modality,
         "patient_label": series.patient_label,

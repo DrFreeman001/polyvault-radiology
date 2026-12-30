@@ -10,6 +10,7 @@ import importlib
 import inspect
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -77,6 +78,25 @@ MIME_MAP: dict[str, str] = {
 
 
 _VALID_HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
+
+
+def _safe_float(val: Any, default: float) -> float:
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except Exception:
+        return default
+
+
+def _parse_bool_flag(raw: Any, default: bool = True) -> bool:
+    s = str(raw if raw is not None else "").strip().lower()
+    if not s:
+        return default
+    if s in ("0", "false", "no", "off"):
+        return False
+    if s in ("1", "true", "yes", "on"):
+        return True
+    return default
 
 
 def _optional_attr(module_name: str, attr_name: str) -> Any:
@@ -723,12 +743,20 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
 
         try:
             series, vol = get_cached_series_from_file(Path(model["path"]), anonymize=True)
-        except (FileNotFoundError, ValueError) as exc:
-            self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+        except FileNotFoundError:
+            self._send_json({"error": "Série DICOM introuvable"}, HTTPStatus.NOT_FOUND)
+            return
+        except ValueError:
+            self._send_json({"error": "Série DICOM illisible ou invalide"}, HTTPStatus.NOT_FOUND)
             return
 
         if sub == "info":
             presets, rec_key = compute_dynamic_window_presets(series, vol)
+            import numpy as _np
+
+            finite_vals = vol[_np.isfinite(vol)]
+            hu_min_val = round(_safe_float(finite_vals.min(), 0.0), 1) if finite_vals.size else 0.0
+            hu_max_val = round(_safe_float(finite_vals.max(), 0.0), 1) if finite_vals.size else 0.0
             self._send_json({
                 "model_id": model_id,
                 "series_uid": series.series_uid,
@@ -738,12 +766,14 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 "anonymized": series.anonymized,
                 "shape_zyx": list(vol.shape),
                 "spacing_mm": list(series.spacing_mm),
-                "hu_min": round(float(vol.min()), 1),
-                "hu_max": round(float(vol.max()), 1),
+                "hu_min": hu_min_val,
+                "hu_max": hu_max_val,
                 "presets": presets,
                 "recommended_preset": rec_key,
                 "default_wl": presets[rec_key]["wl"],
                 "default_ww": presets[rec_key]["ww"],
+                "sharpness_supported": True,
+                "default_sharpness": 65,
             })
             return
 
@@ -751,15 +781,17 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             plane = qs.get("plane", ["axial"])[0]
             raw_idx = qs.get("index", [""])[0]
             idx = int(raw_idx) if raw_idx.lstrip("-").isdigit() else None
-            wl = float(qs.get("wl", ["800"])[0])
-            ww = float(qs.get("ww", ["2500"])[0])
+            wl = _safe_float(qs.get("wl", ["800"])[0], 800.0)
+            ww = _safe_float(qs.get("ww", ["2500"])[0], 2500.0)
+            sharpness = max(0.0, min(100.0, _safe_float(qs.get("sharpness", ["0"])[0], 0.0)))
+            metal_guard = _parse_bool_flag(qs.get("metal_guard", ["1"])[0], default=True)
             roi_dict: dict[str, float] | None = None
             raw_roi = qs.get("roi", [""])[0].strip()
             if raw_roi:
                 rparts = [p.strip() for p in raw_roi.split(",") if p.strip()]
                 if len(rparts) == 6:
-                    try:
-                        vals = [float(v) for v in rparts]
+                    vals = [_safe_float(v, float("nan")) for v in rparts]
+                    if all(math.isfinite(v) for v in vals):
                         roi_dict = {
                             "x0": vals[0],
                             "x1": vals[1],
@@ -768,8 +800,6 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                             "z0": vals[4],
                             "z1": vals[5],
                         }
-                    except ValueError:
-                        roi_dict = None
             png_bytes = render_single_mpr_slice_png_bytes(
                 series,
                 vol,
@@ -779,28 +809,20 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 ww=ww,
                 size=360,
                 roi=roi_dict,
+                sharpness=sharpness,
+                metal_guard=metal_guard,
             )
             self._send_bytes(png_bytes, "image/png", cache_control="no-store")
             return
 
         if sub == "raycast":
             mode = qs.get("mode", ["composite"])[0]
-            try:
-                azimuth = float(qs.get("azimuth", ["35"])[0])
-            except ValueError:
-                azimuth = 35.0
-            try:
-                elevation = float(qs.get("elevation", ["20"])[0])
-            except ValueError:
-                elevation = 20.0
-            try:
-                wl = float(qs.get("wl", ["300"])[0])
-            except ValueError:
-                wl = 300.0
-            try:
-                ww = float(qs.get("ww", ["1500"])[0])
-            except ValueError:
-                ww = 1500.0
+            azimuth = _safe_float(qs.get("azimuth", ["35"])[0], 35.0)
+            elevation = _safe_float(qs.get("elevation", ["20"])[0], 20.0)
+            wl = _safe_float(qs.get("wl", ["300"])[0], 300.0)
+            ww = _safe_float(qs.get("ww", ["1500"])[0], 1500.0)
+            sharpness = max(0.0, min(100.0, _safe_float(qs.get("sharpness", ["0"])[0], 0.0)))
+            metal_guard = _parse_bool_flag(qs.get("metal_guard", ["1"])[0], default=True)
             try:
                 max_dim = max(64, min(512, int(qs.get("max_dim", ["192"])[0])))
             except ValueError:
@@ -812,8 +834,8 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             if raw_roi:
                 rparts = [p.strip() for p in raw_roi.split(",") if p.strip()]
                 if len(rparts) == 6:
-                    try:
-                        vals = [float(v) for v in rparts]
+                    vals = [_safe_float(v, float("nan")) for v in rparts]
+                    if all(math.isfinite(v) for v in vals):
                         roi_dict = {
                             "x0": vals[0],
                             "x1": vals[1],
@@ -822,20 +844,15 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                             "z0": vals[4],
                             "z1": vals[5],
                         }
-                    except ValueError:
-                        roi_dict = None
             elif any(k in qs for k in ("x0", "x1", "y0", "y1", "z0", "z1")):
-                try:
-                    roi_dict = {
-                        "x0": float(qs.get("x0", ["0"])[0]),
-                        "x1": float(qs.get("x1", ["1"])[0]),
-                        "y0": float(qs.get("y0", ["0"])[0]),
-                        "y1": float(qs.get("y1", ["1"])[0]),
-                        "z0": float(qs.get("z0", ["0"])[0]),
-                        "z1": float(qs.get("z1", ["1"])[0]),
-                    }
-                except ValueError:
-                    roi_dict = None
+                roi_dict = {
+                    "x0": _safe_float(qs.get("x0", ["0"])[0], 0.0),
+                    "x1": _safe_float(qs.get("x1", ["1"])[0], 1.0),
+                    "y0": _safe_float(qs.get("y0", ["0"])[0], 0.0),
+                    "y1": _safe_float(qs.get("y1", ["1"])[0], 1.0),
+                    "z0": _safe_float(qs.get("z0", ["0"])[0], 0.0),
+                    "z1": _safe_float(qs.get("z1", ["1"])[0], 1.0),
+                }
 
             png_bytes = render_volume_raycast_png(
                 Path(model["path"]),
@@ -847,6 +864,8 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 roi=roi_dict,
                 suppress_metal=suppress_metal,
                 max_dim=max_dim,
+                sharpness=sharpness,
+                metal_guard=metal_guard,
             )
             self._send_bytes(png_bytes, "image/png", cache_control="no-store")
             return
@@ -859,23 +878,19 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             wl_val: float | None = None
             ww_val: float | None = None
             if "wl" in qs and qs["wl"][0].strip():
-                try:
-                    wl_val = float(qs["wl"][0])
-                except ValueError:
-                    wl_val = None
+                cand = _safe_float(qs["wl"][0], float("nan"))
+                wl_val = cand if math.isfinite(cand) else None
             if "ww" in qs and qs["ww"][0].strip():
-                try:
-                    ww_val = float(qs["ww"][0])
-                except ValueError:
-                    ww_val = None
+                cand = _safe_float(qs["ww"][0], float("nan"))
+                ww_val = cand if math.isfinite(cand) else None
             suppress_metal = qs.get("suppress_metal", ["0"])[0].strip().lower() in ("1", "true", "yes", "on")
             roi_dict = None
             raw_roi = qs.get("roi", [""])[0].strip()
             if raw_roi:
                 rparts = [p.strip() for p in raw_roi.split(",") if p.strip()]
                 if len(rparts) == 6:
-                    try:
-                        vals = [float(v) for v in rparts]
+                    vals = [_safe_float(v, float("nan")) for v in rparts]
+                    if all(math.isfinite(v) for v in vals):
                         roi_dict = {
                             "x0": vals[0],
                             "x1": vals[1],
@@ -884,8 +899,6 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                             "z0": vals[4],
                             "z1": vals[5],
                         }
-                    except ValueError:
-                        roi_dict = None
             brick_bytes, _meta = export_webgl_volume_brick(
                 Path(model["path"]),
                 max_dim=max_dim,
@@ -1221,10 +1234,10 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 try:
                     res = export_anonymized_to_dentavault(Path(m["path"]), dentavault_inbox_dir=inbox_path)
                     self._send_json(res)
-                except FileNotFoundError as exc:
-                    self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
-                except ValueError as exc:
-                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                except FileNotFoundError:
+                    self._send_json({"error": "Source DICOM introuvable"}, HTTPStatus.NOT_FOUND)
+                except ValueError:
+                    self._send_json({"error": "Anonymization export failed"}, HTTPStatus.BAD_REQUEST)
             elif path.startswith("/api/dicom/") and path.endswith("/export-anonymized"):
                 parts = [p for p in path.split("/") if p]
                 model_id = int(parts[2])
@@ -1237,10 +1250,10 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 try:
                     res = anonymize_series_or_folder(Path(m["path"]), out_root)
                     self._send_json(res)
-                except FileNotFoundError as exc:
-                    self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
-                except ValueError as exc:
-                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                except FileNotFoundError:
+                    self._send_json({"error": "Source DICOM introuvable"}, HTTPStatus.NOT_FOUND)
+                except ValueError:
+                    self._send_json({"error": "Anonymization export failed"}, HTTPStatus.BAD_REQUEST)
             elif path == "/api/dicom/anonymize-folder":
                 src_dir = str(body.get("source_dir") or "").strip()
                 dst_dir = str(body.get("target_dir") or "").strip()
@@ -1250,10 +1263,10 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 try:
                     res = anonymize_series_or_folder(Path(src_dir), Path(dst_dir))
                     self._send_json(res)
-                except FileNotFoundError as exc:
-                    self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
-                except ValueError as exc:
-                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                except FileNotFoundError:
+                    self._send_json({"error": "Source DICOM introuvable"}, HTTPStatus.NOT_FOUND)
+                except ValueError:
+                    self._send_json({"error": "Anonymization export failed"}, HTTPStatus.BAD_REQUEST)
             elif path == "/api/cli/open-path":
                 raw_target = str(body.get("path") or "").strip()
                 mode = str(body.get("mode") or "open").strip().lower()

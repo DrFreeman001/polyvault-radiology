@@ -22,14 +22,14 @@ BUILTIN_THEMES: list[ThemeDef] = [
     ThemeDef(
         label_fr="CBCT & Dentaire 3D",
         label_en="CBCT & Dental 3D",
-        color="#06b6d4",
+        color="#0ea5e9",
         icon="🦷",
         keywords=("cbct", "cone beam", "dental", "dentaire", "mandible", "maxilla", "implant", "tooth", "teeth"),
     ),
     ThemeDef(
         label_fr="Scanner CT & Osseux",
         label_en="CT Scan & Bone",
-        color="#0ea5e9",
+        color="#6366f1",
         icon="🦴",
         keywords=("ct", "scanner", "skull", "crane", "spine", "rachis", "bone", "os", "thorax", "abdomen"),
     ),
@@ -43,14 +43,14 @@ BUILTIN_THEMES: list[ThemeDef] = [
     ThemeDef(
         label_fr="Radiologie Dentaire 2D",
         label_en="2D Dental Radiography",
-        color="#38bdf8",
+        color="#d97706",
         icon="🩻",
         keywords=("pano", "panoramic", "panoramique", "rvg", "px", "io", "intraoral", "ceph"),
     ),
     ThemeDef(
         label_fr="Volumes NIfTI & NRRD",
         label_en="NIfTI & NRRD Volumes",
-        color="#0284c7",
+        color="#8b5cf6",
         icon="🧊",
         keywords=("nifti", "nrrd", "seg", "segmentation", "label", "atlas"),
     ),
@@ -70,7 +70,7 @@ class ClassificationResult:
 
 
 def get_theme_color(theme_name: str) -> str:
-    return THEME_COLORS.get(theme_name, "#06b6d4")
+    return THEME_COLORS.get(theme_name, "#0ea5e9")
 
 
 def classify_model(

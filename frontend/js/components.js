@@ -457,7 +457,7 @@ export function renderDuplicatesView(dups, activeTab = "exact") {
                       <div class="dup-item-row">
                         <div style="min-width:0;flex:1;">
                           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:3px;">
-                            <span class="format-badge" style="background:${escapeHtml(it.badge_color || "#64748b")}">${escapeHtml(it.format_label || it.ext || "3D")}</span>
+                            <span class="format-badge" style="background:${escapeHtml(it.badge_color || "var(--text-muted)")}">${escapeHtml(it.format_label || it.ext || "3D")}</span>
                             <span class="tier-pill ${escapeHtml(tr)}">${tierIcon(tr)} ${escapeHtml(t(`tier_${tr}`))}</span>
                             <span class="muted" style="font-size:11.5px;margin:0;">${escapeHtml(formatDims(it))} · ${formatNumber(it.face_count)} tris · ${formatBytes(it.size_bytes)}</span>
                           </div>
@@ -525,7 +525,7 @@ export function renderDuplicatesView(dups, activeTab = "exact") {
             <span class="tag-chip">BLAKE2b-256 ${escapeHtml(g.hash.slice(0, 12))}</span>
           </div>
         </div>
-        ${g.has_cloud_copy ? `<div class="muted" style="margin-bottom:8px;font-size:12px;color:#7dd3fc;">${escapeHtml(t("dup_cloud_warn"))}</div>` : ""}
+        ${g.has_cloud_copy ? `<div class="muted" style="margin-bottom:8px;font-size:12px;color:var(--accent);">${escapeHtml(t("dup_cloud_warn"))}</div>` : ""}
         ${g.items
           .map((it) => {
             const tr = it.storage_tier || "local";

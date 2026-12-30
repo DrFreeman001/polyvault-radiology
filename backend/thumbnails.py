@@ -23,6 +23,7 @@ FAMILY_BASE_RGB: dict[str, tuple[int, int, int]] = {
 }
 
 _BACKDROP_CACHE: dict[int, Image.Image] = {}
+DEFAULT_DICOM_THUMB_SHARPNESS: float = 35.0
 
 
 def _get_studio_backdrop(px: int) -> Image.Image:
@@ -373,6 +374,40 @@ def _render_vector_card(parsed: ParsedModel, size: int) -> Image.Image:
     return bg.convert("RGB")
 
 
+def render_dicom_mpr_thumbnail(
+    series: object,
+    vol: np.ndarray,
+    out_png_path: Path,
+    *,
+    window_center: float = 800.0,
+    window_width: float = 2500.0,
+    size: int = 512,
+    sharpness: float = DEFAULT_DICOM_THUMB_SHARPNESS,
+    metal_guard: bool = True,
+    fast_save: bool = False,
+) -> Path:
+    """Render and save a DICOM MPR orthoslice thumbnail with mild default sharpness (35.0)."""
+    from backend.dicom_engine import render_mpr_orthoslices_png_bytes
+
+    out_png_path.parent.mkdir(parents=True, exist_ok=True)
+    png_bytes = render_mpr_orthoslices_png_bytes(
+        series,  # type: ignore[arg-type]
+        vol,
+        window_center=window_center,
+        window_width=window_width,
+        size=size,
+        fast_save=fast_save,
+        sharpness=sharpness,
+        metal_guard=metal_guard,
+    )
+    if out_png_path.suffix.lower() == ".webp":
+        im = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+        im.save(out_png_path, format="WEBP", quality=84, method=1 if fast_save else 4)
+    else:
+        out_png_path.write_bytes(png_bytes)
+    return out_png_path
+
+
 def generate_model_thumbnail(
     parsed: ParsedModel,
     out_png_path: Path,
@@ -402,6 +437,30 @@ def generate_model_thumbnail(
         img = _render_point_cloud_studio(parsed, size)
     elif img is None and parsed.embedded_thumb_png:
         img = _render_embedded_composite(parsed.embedded_thumb_png, size)
+    elif img is None and parsed.family == "radiology_dicom":
+        src_path = getattr(parsed, "path", None)
+        if src_path and Path(src_path).is_file():
+            try:
+                from backend.dicom_engine import (
+                    compute_dynamic_window_presets,
+                    get_cached_series_from_file,
+                    render_mpr_orthoslices_png_bytes,
+                )
+
+                series, vol = get_cached_series_from_file(Path(src_path), anonymize=True)
+                presets, rec_key = compute_dynamic_window_presets(series, vol)
+                mpr_png = render_mpr_orthoslices_png_bytes(
+                    series,
+                    vol,
+                    window_center=float(presets[rec_key]["wl"]),
+                    window_width=float(presets[rec_key]["ww"]),
+                    size=size,
+                    fast_save=fast_save,
+                    sharpness=DEFAULT_DICOM_THUMB_SHARPNESS,
+                )
+                img = Image.open(io.BytesIO(mpr_png)).convert("RGB")
+            except Exception:
+                img = None
 
     if img is None:
         img = _render_vector_card(parsed, size)

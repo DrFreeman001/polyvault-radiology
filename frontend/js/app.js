@@ -15,6 +15,7 @@ import {
 } from "./components.js";
 import {
   applyDomTranslations,
+  getLang,
   setLang,
   t,
   translateProject,
@@ -93,6 +94,8 @@ let compareModels = [null, null];
 let compareGhostActive = false;
 let galleryObserver = null;
 let queryGeneration = 0;
+let viewerLoadGeneration = 0;
+let dicomSetupGeneration = 0;
 const pendingThumbPriorityIds = new Set();
 let thumbPriorityTimer = null;
 
@@ -812,16 +815,26 @@ function normalizeParametricEntries(m) {
 }
 
 function contrastColorForHex(hexStr) {
-  const clean = String(hexStr || "").replace("#", "");
-  if (clean.length < 6) return "#ffffff";
-  const r = parseInt(clean.slice(0, 2), 16) || 0;
-  const g = parseInt(clean.slice(2, 4), 16) || 0;
-  const b = parseInt(clean.slice(4, 6), 16) || 0;
-  const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-  return lum > 155 ? "#0b0e16" : "#f8fafc";
+  const clean = String(hexStr || "").replace("#", "").trim();
+  if (clean.length < 6) return "var(--text-primary)";
+  const toLinear = (c8) => {
+    const s = c8 / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  const r = toLinear(parseInt(clean.slice(0, 2), 16) || 0);
+  const g = toLinear(parseInt(clean.slice(2, 4), 16) || 0);
+  const b = toLinear(parseInt(clean.slice(4, 6), 16) || 0);
+  const relLum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  // Choose dark vs light ink based on higher WCAG 2.1 contrast ratio
+  const contrastDark = (relLum + 0.05) / (0.003 + 0.05);
+  const contrastLight = (0.95 + 0.05) / (relLum + 0.05);
+  return contrastDark >= contrastLight ? "var(--viewport-bg)" : "var(--on-dark-fg)";
 }
 
 async function openViewer(modelId) {
+  const gen = ++viewerLoadGeneration;
+  ++dicomSetupGeneration;
+  resetDicomInspectorState();
   const modal = document.getElementById("viewer-modal");
   modal.hidden = false;
 
@@ -837,6 +850,7 @@ async function openViewer(modelId) {
 
   try {
     const m = await api.getModel(modelId);
+    if (gen !== viewerLoadGeneration) return;
     state.activeModel = m;
     renderViewerInspector(m);
     setupDicomInspector(m);
@@ -869,6 +883,7 @@ async function openViewer(modelId) {
     if (measPill) measPill.hidden = true;
 
     const res = await viewer.loadModel(m);
+    if (gen !== viewerLoadGeneration || res?.stale) return;
     loading.hidden = true;
     renderInspectorParts();
     applySelectedViewerBed();
@@ -878,6 +893,7 @@ async function openViewer(modelId) {
       fallback.hidden = false;
     }
   } catch (err) {
+    if (gen !== viewerLoadGeneration) return;
     loading.hidden = true;
     fallback.textContent = err.message;
     fallback.hidden = false;
@@ -893,7 +909,7 @@ function renderViewerInspector(m) {
 
   const favBtn = document.getElementById("btn-viewer-fav");
   favBtn.textContent = m.favorite ? "★" : "☆";
-  favBtn.style.color = m.favorite ? "#facc15" : "";
+  favBtn.style.color = m.favorite ? "var(--warn)" : "";
 
   document.getElementById("viewer-dim-pill").textContent = formatDims(m);
 
@@ -1076,10 +1092,14 @@ function renderViewerInspector(m) {
 }
 
 function closeViewer() {
+  ++viewerLoadGeneration;
+  ++dicomSetupGeneration;
+  resetDicomInspectorState();
   document.getElementById("viewer-modal").hidden = true;
   if (viewer) {
     viewer.setLayFlatMode(false);
     viewer.setMeasureMode(false);
+    viewer.clearModel();
     viewer.stop();
   }
   state.activeModel = null;
@@ -2808,9 +2828,12 @@ function bindEvents() {
 
   document.getElementById("btn-viewer-fav").addEventListener("click", async () => {
     if (!state.activeModel) return;
-    const updated = await api.patchModel(state.activeModel.id, { favorite: !state.activeModel.favorite });
-    state.activeModel = updated;
-    renderViewerInspector(updated);
+    const targetId = state.activeModel.id;
+    const updated = await api.patchModel(targetId, { favorite: !state.activeModel.favorite });
+    if (state.activeModel && state.activeModel.id === targetId) {
+      state.activeModel = updated;
+      renderViewerInspector(updated);
+    }
     refreshCurrentView();
   });
   document.getElementById("btn-viewer-capture").addEventListener("click", async () => {
@@ -2828,9 +2851,12 @@ function bindEvents() {
   });
   document.getElementById("btn-insp-ai")?.addEventListener("click", async () => {
     if (!state.activeModel) return;
-    const res = await api.aiClassifyModel(state.activeModel.id, true);
-    state.activeModel = res.model;
-    renderViewerInspector(res.model);
+    const targetId = state.activeModel.id;
+    const res = await api.aiClassifyModel(targetId, true);
+    if (state.activeModel && state.activeModel.id === targetId) {
+      state.activeModel = res.model;
+      renderViewerInspector(res.model);
+    }
     const shapeTxt = state.lang === "en" ? res.ai.shape_en : res.ai.shape_fr;
     showToast(t("ai_result_toast", { shape: shapeTxt }));
     refreshCurrentView();
@@ -3656,7 +3682,62 @@ function initV22Features() {
 }
 
 let dicomRefreshTimers = {};
+
+function resetDicomInspectorState() {
+  Object.values(dicomRefreshTimers).forEach((tm) => clearTimeout(tm));
+  dicomRefreshTimers = {};
+
+  for (const id of ["dicom-img-axial", "dicom-img-coronal", "dicom-img-sagittal", "dicom-img-raycast"]) {
+    const img = document.getElementById(id);
+    if (img) {
+      img.onload = null;
+      img.onerror = null;
+      img.onwheel = null;
+      img.removeAttribute("src");
+      img.classList.remove("is-loading", "is-error");
+      const frame = img.closest(".dicom-slice-frame");
+      const loadingEl = frame?.querySelector(".dicom-slice-loading");
+      const errorEl = frame?.querySelector(".dicom-slice-error");
+      if (loadingEl) loadingEl.hidden = true;
+      if (errorEl) errorEl.hidden = true;
+    }
+  }
+
+  for (const id of ["btn-dicom-build-printable", "btn-dicom-export-anon", "btn-dicom-dentavault-handoff", "btn-dicom-load-vol3d", "btn-dicom-rebuild-3d"]) {
+    const btn = document.getElementById(id);
+    if (btn) {
+      btn.onclick = null;
+      btn.disabled = true;
+    }
+  }
+
+  const resBox = document.getElementById("dicom-print-result-box");
+  if (resBox) {
+    resBox.hidden = true;
+    resBox.textContent = "";
+  }
+  const dvStatus = document.getElementById("dicom-dentavault-status");
+  if (dvStatus) {
+    dvStatus.hidden = true;
+    dvStatus.textContent = "";
+  }
+  const volCanvas = document.getElementById("dicom-vol3d-canvas");
+  if (volCanvas) {
+    volCanvas.style.display = "none";
+    volCanvas.onpointerdown = null;
+    volCanvas.onpointermove = null;
+    volCanvas.onpointerup = null;
+  }
+  const volStatus = document.getElementById("dicom-vol3d-status");
+  if (volStatus) volStatus.textContent = "";
+  const anonLabelEl = document.getElementById("dicom-anon-label");
+  if (anonLabelEl) anonLabelEl.value = "";
+}
+
 function setupDicomInspector(m) {
+  const setupGen = ++dicomSetupGeneration;
+  resetDicomInspectorState();
+
   const sec = document.getElementById("inspector-dicom-section");
   const docSec = document.getElementById("inspector-print-doctor-section");
   if (!sec) return;
@@ -3669,12 +3750,18 @@ function setupDicomInspector(m) {
   const wlInput = document.getElementById("dicom-wl-input");
   const wwInput = document.getElementById("dicom-ww-input");
   const isoInput = document.getElementById("dicom-iso-hu");
+  const sharpChk = document.getElementById("chk-dicom-sharpness");
+  const sharpSlider = document.getElementById("dicom-sharpness-slider");
+  const sharpVal = document.getElementById("dicom-sharpness-val");
+  const metalGuardChk = document.getElementById("chk-dicom-metal-guard");
 
   const planes = [
     { key: "axial", img: document.getElementById("dicom-img-axial"), slider: document.getElementById("dicom-slider-axial"), lbl: document.getElementById("dicom-lbl-axial") },
     { key: "coronal", img: document.getElementById("dicom-img-coronal"), slider: document.getElementById("dicom-slider-coronal"), lbl: document.getElementById("dicom-lbl-coronal") },
     { key: "sagittal", img: document.getElementById("dicom-img-sagittal"), slider: document.getElementById("dicom-slider-sagittal"), lbl: document.getElementById("dicom-lbl-sagittal") },
   ];
+  const planeReqSeq = { axial: 0, coronal: 0, sagittal: 0, raycast: 0 };
+  let currentIs2d = false;
 
   const roiInputs = {
     x0: document.getElementById("dicom-roi-x0"),
@@ -3684,6 +3771,22 @@ function setupDicomInspector(m) {
     z0: document.getElementById("dicom-roi-z0"),
     z1: document.getElementById("dicom-roi-z1"),
   };
+
+  function getSharpnessOpts() {
+    const enabled = sharpChk ? sharpChk.checked : true;
+    const rawStrength = sharpSlider ? Number(sharpSlider.value || 0) : 65;
+    const sharpness = enabled ? Math.max(0, Math.min(100, rawStrength)) : 0;
+    const metalGuard = metalGuardChk ? Boolean(metalGuardChk.checked) : true;
+    return { sharpness, metalGuard };
+  }
+
+  function syncSharpnessReadout() {
+    const { sharpness } = getSharpnessOpts();
+    if (sharpSlider) sharpSlider.disabled = sharpChk ? !sharpChk.checked : false;
+    if (metalGuardChk) metalGuardChk.disabled = sharpChk ? !sharpChk.checked : false;
+    if (sharpVal) sharpVal.textContent = `${sharpness}%`;
+  }
+  syncSharpnessReadout();
 
   function getActiveRoi() {
     const x0 = Math.max(0, Math.min(95, Number(roiInputs.x0?.value ?? 0))) / 100;
@@ -3698,20 +3801,54 @@ function setupDicomInspector(m) {
     return { x0, x1, y0, y1, z0, z1 };
   }
 
+  function loadSliceImage(imgEl, key, url) {
+    if (!imgEl) return;
+    const frame = imgEl.closest(".dicom-slice-frame");
+    const loadingEl = frame?.querySelector(".dicom-slice-loading");
+    const errorEl = frame?.querySelector(".dicom-slice-error");
+    const seq = ++planeReqSeq[key];
+
+    imgEl.classList.add("is-loading");
+    imgEl.classList.remove("is-error");
+    if (loadingEl) loadingEl.hidden = false;
+    if (errorEl) errorEl.hidden = true;
+
+    imgEl.onload = () => {
+      if (setupGen !== dicomSetupGeneration || seq !== planeReqSeq[key]) return;
+      imgEl.classList.remove("is-loading", "is-error");
+      if (loadingEl) loadingEl.hidden = true;
+      if (errorEl) errorEl.hidden = true;
+    };
+    imgEl.onerror = () => {
+      if (setupGen !== dicomSetupGeneration || seq !== planeReqSeq[key]) return;
+      imgEl.classList.remove("is-loading");
+      imgEl.classList.add("is-error");
+      if (loadingEl) loadingEl.hidden = true;
+      if (errorEl) errorEl.hidden = false;
+    };
+    imgEl.src = url;
+  }
+
   function refreshSlice(planeObj) {
+    if (setupGen !== dicomSetupGeneration) return;
     if (!planeObj.img || !planeObj.slider) return;
+    // P0.6: Skip hidden coronal/sagittal slice fetches on 2D acquisitions
+    const card = planeObj.img.closest(".dicom-slice-card");
+    if ((currentIs2d && planeObj.key !== "axial") || (card && card.hidden)) return;
     const idx = Number(planeObj.slider.value || 0);
     const max = Number(planeObj.slider.max || 0) + 1;
     const wl = Number(wlInput?.value || 800);
     const ww = Number(wwInput?.value || 2500);
     if (planeObj.lbl) planeObj.lbl.textContent = `${planeObj.key.toUpperCase()} ${idx + 1}/${max}`;
-    planeObj.img.src = api.getDicomSliceUrl(m.id, planeObj.key, idx, wl, ww, getActiveRoi());
+    const url = api.getDicomSliceUrl(m.id, planeObj.key, idx, wl, ww, getActiveRoi(), getSharpnessOpts());
+    loadSliceImage(planeObj.img, planeObj.key, url);
   }
 
   function refreshRaycast() {
+    if (setupGen !== dicomSetupGeneration) return;
     const rcBox = document.getElementById("dicom-raycast-box");
     const rcImg = document.getElementById("dicom-img-raycast");
-    if (!rcImg || (rcBox && rcBox.hidden)) return;
+    if (!rcImg || currentIs2d || (rcBox && (rcBox.hidden || !rcBox.open))) return;
     const mode = document.getElementById("dicom-raycast-mode")?.value || "composite";
     const azimuth = Number(document.getElementById("dicom-raycast-azimuth")?.value ?? 35);
     const elevation = Number(document.getElementById("dicom-raycast-elevation")?.value ?? 20);
@@ -3722,7 +3859,8 @@ function setupDicomInspector(m) {
     const elLbl = document.getElementById("dicom-lbl-raycast-el");
     if (azLbl) azLbl.textContent = `${azimuth}°`;
     if (elLbl) elLbl.textContent = `${elevation}°`;
-    rcImg.src = api.getDicomRaycastUrl(m.id, {
+    const { sharpness, metalGuard } = getSharpnessOpts();
+    const url = api.getDicomRaycastUrl(m.id, {
       mode,
       azimuth,
       elevation,
@@ -3730,12 +3868,58 @@ function setupDicomInspector(m) {
       ww,
       suppressMetal,
       roi: getActiveRoi(),
+      sharpness,
+      metalGuard,
     });
+    loadSliceImage(rcImg, "raycast", url);
   }
 
   function refreshAllSlices() {
+    if (setupGen !== dicomSetupGeneration) return;
     planes.forEach((p) => refreshSlice(p));
     refreshRaycast();
+  }
+
+  // Wire Retry buttons for MPR planes & Raycast
+  sec.querySelectorAll(".dicom-retry-btn").forEach((btn) => {
+    btn.onclick = () => {
+      const key = btn.dataset.retryPlane;
+      if (key === "raycast") {
+        refreshRaycast();
+      } else {
+        const p = planes.find((pl) => pl.key === key);
+        if (p) refreshSlice(p);
+      }
+    };
+  });
+
+  // Wire 2D & 3D CBCT Sharpness Controls
+  if (sharpChk) {
+    sharpChk.onchange = () => {
+      syncSharpnessReadout();
+      refreshAllSlices();
+    };
+  }
+  if (metalGuardChk) {
+    metalGuardChk.onchange = () => {
+      refreshAllSlices();
+    };
+  }
+  if (sharpSlider) {
+    sharpSlider.oninput = () => {
+      syncSharpnessReadout();
+      clearTimeout(dicomRefreshTimers.sharpness);
+      dicomRefreshTimers.sharpness = setTimeout(refreshAllSlices, 80);
+    };
+  }
+
+  const rcBoxDetails = document.getElementById("dicom-raycast-box");
+  if (rcBoxDetails) {
+    rcBoxDetails.ontoggle = () => {
+      if (setupGen === dicomSetupGeneration && rcBoxDetails.open) {
+        refreshRaycast();
+      }
+    };
   }
 
   const rcModeSel = document.getElementById("dicom-raycast-mode");
@@ -3780,6 +3964,7 @@ function setupDicomInspector(m) {
   api
     .getDicomInfo(m.id)
     .then((info) => {
+      if (setupGen !== dicomSetupGeneration) return;
       const [nz, ny, nx] = info.shape_zyx || [1, 1, 1];
       const presets = info.presets || {};
       if (presetSel) {
@@ -3843,13 +4028,17 @@ function setupDicomInspector(m) {
         };
         anonBaseOpts.hidden = !anonBaseChk.checked;
       }
-      if (anonLabelIn && info.patient_label && !anonLabelIn.value) {
-        anonLabelIn.value = String(info.patient_label).replace(/[^A-Za-z0-9-]/g, "").toUpperCase().slice(0, 14);
+      if (anonLabelIn) {
+        anonLabelIn.value = info.patient_label
+          ? String(info.patient_label).replace(/[^A-Za-z0-9-]/g, "").toUpperCase().slice(0, 14)
+          : "";
       }
 
       const buildBtn = document.getElementById("btn-dicom-build-printable");
       if (buildBtn) {
+        buildBtn.disabled = false;
         buildBtn.onclick = async () => {
+          if (setupGen !== dicomSetupGeneration) return;
           const mode = printModeSel?.value || "bone_only";
           const threshMode = document.getElementById("dicom-thresh-mode")?.value || "hu";
           const ostEnabled = Boolean(ostChk?.checked);
@@ -3894,6 +4083,7 @@ function setupDicomInspector(m) {
           }
           try {
             const res = await api.buildDicomPrintable(m.id, payload);
+            if (setupGen !== dicomSetupGeneration) return;
             showToast(t("toast_dicom_build_ok", { name: res.filename }));
             if (resBox) {
               resBox.hidden = false;
@@ -3917,14 +4107,17 @@ function setupDicomInspector(m) {
                 `<button id="btn-dicom-reveal-gen" class="btn-secondary full-width">${escapeHtml(t("dicom_reveal_generated"))}</button>` +
                 `</div>`;
               document.getElementById("btn-dicom-open-gen")?.addEventListener("click", async () => {
+                if (setupGen !== dicomSetupGeneration) return;
                 if (viewer && res.preview_glb_url) {
                   viewer.setXray(false);
                   await viewer.loadGlb(res.preview_glb_url);
                 }
               });
               document.getElementById("btn-dicom-open-xray")?.addEventListener("click", async () => {
+                if (setupGen !== dicomSetupGeneration) return;
                 if (viewer && res.preview_glb_url) {
-                  await viewer.loadGlb(res.preview_glb_url);
+                  const loaded = await viewer.loadGlb(res.preview_glb_url);
+                  if (setupGen !== dicomSetupGeneration || loaded?.stale) return;
                   viewer.setXray(true);
                   const xBtn = document.getElementById("btn-3d-xray");
                   if (xBtn) {
@@ -3934,25 +4127,29 @@ function setupDicomInspector(m) {
                 }
               });
               document.getElementById("btn-dicom-reveal-gen")?.addEventListener("click", async () => {
+                if (setupGen !== dicomSetupGeneration) return;
                 try {
                   await api.revealDicomExport(m.id, res.filename);
                 } catch (err) {
+                  if (setupGen !== dicomSetupGeneration) return;
                   showToast(err.message);
                 }
               });
             }
             refreshCurrentView();
           } catch (err) {
+            if (setupGen !== dicomSetupGeneration) return;
             showToast(err.message);
             if (resBox) resBox.textContent = err.message;
           } finally {
-            buildBtn.disabled = false;
+            if (setupGen === dicomSetupGeneration) buildBtn.disabled = false;
           }
         };
       }
 
       const dims = { axial: nz, coronal: ny, sagittal: nx };
       const is2d = nz <= 1;
+      currentIs2d = is2d;
       const rcBox = document.getElementById("dicom-raycast-box");
       if (rcBox) rcBox.hidden = is2d;
       planes.forEach((p) => {
@@ -3984,15 +4181,19 @@ function setupDicomInspector(m) {
 
       const anonBtn = document.getElementById("btn-dicom-export-anon");
       if (anonBtn) {
+        anonBtn.disabled = false;
         anonBtn.onclick = async () => {
+          if (setupGen !== dicomSetupGeneration) return;
           anonBtn.disabled = true;
           try {
             const res = await api.exportAnonymizedDicom(m.id);
+            if (setupGen !== dicomSetupGeneration) return;
             showToast(t("toast_dicom_anon_ok", { n: res.exported_files, dir: res.output_dir }));
           } catch (err) {
+            if (setupGen !== dicomSetupGeneration) return;
             showToast(err.message);
           } finally {
-            anonBtn.disabled = false;
+            if (setupGen === dicomSetupGeneration) anonBtn.disabled = false;
           }
         };
       }
@@ -4001,10 +4202,13 @@ function setupDicomInspector(m) {
       const dvStatus = document.getElementById("dicom-dentavault-status");
       if (dvStatus) dvStatus.hidden = true;
       if (dvBtn) {
+        dvBtn.disabled = false;
         dvBtn.onclick = async () => {
+          if (setupGen !== dicomSetupGeneration) return;
           dvBtn.disabled = true;
           try {
             const res = await api.dentavaultHandoff(m.id);
+            if (setupGen !== dicomSetupGeneration) return;
             const msg = t("dicom_dentavault_ok", { id: res.anon_id || "ANON", dir: res.handoff_dir || "" });
             showToast(msg);
             if (dvStatus) {
@@ -4012,13 +4216,14 @@ function setupDicomInspector(m) {
               dvStatus.textContent = msg;
             }
           } catch (err) {
+            if (setupGen !== dicomSetupGeneration) return;
             showToast(err.message);
             if (dvStatus) {
               dvStatus.hidden = false;
               dvStatus.textContent = err.message;
             }
           } finally {
-            dvBtn.disabled = false;
+            if (setupGen === dicomSetupGeneration) dvBtn.disabled = false;
           }
         };
       }
@@ -4029,7 +4234,9 @@ function setupDicomInspector(m) {
       if (volCanvas) volCanvas.style.display = "none";
       if (volStatus) volStatus.textContent = "";
       if (volBtn && volCanvas) {
+        volBtn.disabled = false;
         volBtn.onclick = async () => {
+          if (setupGen !== dicomSetupGeneration) return;
           volBtn.disabled = true;
           try {
             const url = api.getDicomVolume3dUrl(m.id, {
@@ -4040,14 +4247,25 @@ function setupDicomInspector(m) {
               maxDim: 96,
             });
             const resp = await fetch(url);
+            if (setupGen !== dicomSetupGeneration) return;
             if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
             const buf = await resp.arrayBuffer();
+            if (setupGen !== dicomSetupGeneration) return;
             const dv = new DataView(buf);
             const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
             if (magic !== "PV3V") throw new Error("Invalid PV3V brick header");
-            const nzBrick = dv.getUint32(4, true);
+            // P1-04 & P1-05: Header packs <IIIfff = (nx, ny, nz, sx_mm, sy_mm, sz_mm)
+            const nxBrick = dv.getUint32(4, true);
             const nyBrick = dv.getUint32(8, true);
-            const nxBrick = dv.getUint32(12, true);
+            const nzBrick = dv.getUint32(12, true);
+            const sxMm = Math.max(1e-4, dv.getFloat32(16, true) || 1.0);
+            const syMm = Math.max(1e-4, dv.getFloat32(20, true) || 1.0);
+            const szMm = Math.max(1e-4, dv.getFloat32(24, true) || 1.0);
+            const physX = Math.max(1e-4, nxBrick * sxMm);
+            const physY = Math.max(1e-4, nyBrick * syMm);
+            const physZ = Math.max(1e-4, nzBrick * szMm);
+            // Common pixel-to-physical scale fitting rotated volume bounding sphere without aspect distortion
+            const halfSpan = Math.hypot(physX, physY, physZ) * 0.5;
             const voxels = new Uint8Array(buf, 28);
             volCanvas.style.display = "block";
             if (volStatus) {
@@ -4057,27 +4275,31 @@ function setupDicomInspector(m) {
             let yaw = 0.6;
             let pitch = 0.35;
             const renderBrick = () => {
-              if (!ctx) return;
+              if (!ctx || setupGen !== dicomSetupGeneration) return;
               const w = volCanvas.width;
               const h = volCanvas.height;
               const img = ctx.createImageData(w, h);
               const cy = Math.cos(yaw), sy = Math.sin(yaw);
               const cp = Math.cos(pitch), sp = Math.sin(pitch);
+              const minDim = Math.max(1, Math.min(w, h));
+              const mmPerPx = (2 * halfSpan) / minDim;
+              const halfW = w * 0.5;
+              const halfH = h * 0.5;
               const steps = 48;
               for (let py = 0; py < h; py++) {
-                const v = (py / h) * 2 - 1;
+                const v = (py + 0.5 - halfH) * mmPerPx;
                 for (let px = 0; px < w; px++) {
-                  const u = (px / w) * 2 - 1;
+                  const u = (px + 0.5 - halfW) * mmPerPx;
                   let maxVal = 0;
                   for (let s = 0; s < steps; s++) {
-                    const depth = (s / (steps - 1)) * 2 - 1;
+                    const depth = ((s / (steps - 1)) * 2 - 1) * halfSpan;
                     const rx = u * cy - depth * sy;
                     const rz0 = u * sy + depth * cy;
                     const ry = v * cp - rz0 * sp;
                     const rz = v * sp + rz0 * cp;
-                    const ix = Math.floor((rx * 0.5 + 0.5) * nxBrick);
-                    const iy = Math.floor((ry * 0.5 + 0.5) * nyBrick);
-                    const iz = Math.floor((rz * 0.5 + 0.5) * nzBrick);
+                    const ix = Math.floor((rx / physX + 0.5) * nxBrick);
+                    const iy = Math.floor((ry / physY + 0.5) * nyBrick);
+                    const iz = Math.floor((rz / physZ + 0.5) * nzBrick);
                     if (ix >= 0 && ix < nxBrick && iy >= 0 && iy < nyBrick && iz >= 0 && iz < nzBrick) {
                       const val = voxels[(iz * nyBrick + iy) * nxBrick + ix];
                       if (val > maxVal) maxVal = val;
@@ -4114,10 +4336,11 @@ function setupDicomInspector(m) {
               dragging = false;
             };
           } catch (err) {
+            if (setupGen !== dicomSetupGeneration) return;
             showToast(err.message);
             if (volStatus) volStatus.textContent = err.message;
           } finally {
-            volBtn.disabled = false;
+            if (setupGen === dicomSetupGeneration) volBtn.disabled = false;
           }
         };
       }
@@ -4127,26 +4350,36 @@ function setupDicomInspector(m) {
       }
       const rebuildBtn = document.getElementById("btn-dicom-rebuild-3d");
       if (rebuildBtn) {
+        rebuildBtn.disabled = false;
         rebuildBtn.onclick = async () => {
+          if (setupGen !== dicomSetupGeneration) return;
           const hu = Number(isoInput?.value || 350);
+          rebuildBtn.disabled = true;
           try {
             const res = await api.rebuildDicomIsosurface(m.id, hu, {
               roi: getActiveRoi(),
               reduce_metal_artifacts: Boolean(document.getElementById("chk-dicom-mar")?.checked),
             });
+            if (setupGen !== dicomSetupGeneration) return;
             showToast(t("toast_dicom_iso_ok", { faces: res.face_count, hu }));
-            if (viewer) {
+            if (viewer && setupGen === dicomSetupGeneration) {
               await viewer.loadModel(m);
             }
           } catch (err) {
+            if (setupGen !== dicomSetupGeneration) return;
             showToast(err.message);
+          } finally {
+            if (setupGen === dicomSetupGeneration) rebuildBtn.disabled = false;
           }
         };
       }
 
       refreshAllSlices();
     })
-    .catch((err) => showToast(err.message));
+    .catch((err) => {
+      if (setupGen !== dicomSetupGeneration) return;
+      showToast(err.message);
+    });
 }
 
 function handleCliHashRoutes() {
@@ -4501,15 +4734,15 @@ function initV25Features() {
         badge.textContent = t("v25_update_available", { ver: res.latest_version });
       } else if (res.ok) {
         badge.className = "v25-update-badge";
-        badge.textContent = t("v25_update_up_to_date", { ver: res.current_version || "1.0.1" });
+        badge.textContent = t("v25_update_up_to_date", { ver: res.current_version || "1.0.2" });
       } else {
         badge.className = "v25-update-badge";
-        badge.textContent = t("v25_update_offline", { ver: res.current_version || "1.0.1" });
+        badge.textContent = t("v25_update_offline", { ver: res.current_version || "1.0.2" });
       }
     } catch {
       badge.hidden = false;
       badge.className = "v25-update-badge";
-      badge.textContent = t("v25_update_offline", { ver: "1.0.1" });
+      badge.textContent = t("v25_update_offline", { ver: "1.0.2" });
     }
   });
 

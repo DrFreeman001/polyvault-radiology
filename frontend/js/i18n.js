@@ -492,6 +492,16 @@ export const TRANSLATIONS = {
     dicom_anon_label_field: "Étiquette gravée (Zéro-PHI, A-Z0-9-)",
     dicom_dentavault_btn: "🦷 Envoyer vers DentaVault 3D (Zéro-PHI)",
     dicom_dentavault_ok: "Transfert DentaVault Zéro-PHI OK ({id}) → {dir}",
+    dicom_sharpness_label: "Netteté CBCT",
+    dicom_sharpness_auto: "Auto-Netteté (Anti-Halo)",
+    dicom_sharpness_tooltip: "Amélioration multi-échelle des trabécules osseuses sans altérer les valeurs HU brutes",
+    dicom_metal_guard: "Protection Halo Métallique",
+    dicom_slice_loading: "Chargement de la coupe…",
+    dicom_slice_error: "Échec du chargement de la coupe",
+    dicom_slice_retry: "Réessayer",
+    dicom_sec_raycast: "Aperçu Volume 3D (Raycast / MIP & PV3V)",
+    dicom_sec_roi: "Recadrage 3D (ROI) & Réduction Métal (MAR)",
+    dicom_sec_print: "Reconstruction 3D & Modèles Imprimables",
     v25_group_stacks_btn: "📚 Piles Projets",
     v25_stack_parts_badge: "{n} pièces",
     v25_dup_wasted_by_drive: "Récupérable par disque :",
@@ -527,7 +537,7 @@ export const TRANSLATIONS = {
     v25_backup_btn: "💾 Sauvegarde SQLite (.db.gz)",
     v25_backup_done: "Sauvegarde créée : {file} ({size})",
     v25_backup_count: "{n} snapshot(s) (.db.gz)",
-    v25_update_check_btn: "🔄 Vérifier mises à jour (v1.0.1)",
+    v25_update_check_btn: "🔄 Vérifier mises à jour (v1.0.2)",
     v25_update_up_to_date: "✓ À jour (v{ver})",
     v25_update_available: "⬆ Mise à jour v{ver} disponible",
     v25_update_offline: "Hors ligne (v{ver})",
@@ -1045,7 +1055,7 @@ export const TRANSLATIONS = {
     v25_backup_btn: "💾 SQLite Backup Snapshot (.db.gz)",
     v25_backup_done: "Backup created: {file} ({size})",
     v25_backup_count: "{n} snapshot(s) (.db.gz)",
-    v25_update_check_btn: "🔄 Check GitHub Updates (v1.0.1)",
+    v25_update_check_btn: "🔄 Check GitHub Updates (v1.0.2)",
     v25_update_up_to_date: "✓ Up to date (v{ver})",
     v25_update_available: "⬆ Update v{ver} available",
     v25_update_offline: "Offline (v{ver})",
@@ -1060,6 +1070,16 @@ export const TRANSLATIONS = {
     v252_sys_purge_glb_btn: "🧹 Purge 3D Cache (.glb)",
     v252_sys_cache_meta: "3D Cache: {cache_n} ({cache_size}) · Thumbs: {thumb_size} · DB: {db_size}",
     v252_sys_purge_done: "3D cache purged: {n} file(s), {size} freed",
+    dicom_sharpness_label: "CBCT Sharpness",
+    dicom_sharpness_auto: "Auto-Sharpness (Anti-Halo)",
+    dicom_sharpness_tooltip: "Multi-scale trabecular edge enhancement on display layer without mutating raw HU",
+    dicom_metal_guard: "Metal Halo Guard",
+    dicom_slice_loading: "Loading slice…",
+    dicom_slice_error: "Failed to load slice",
+    dicom_slice_retry: "Retry",
+    dicom_sec_raycast: "3D Volume Preview (Raycast / MIP & PV3V)",
+    dicom_sec_roi: "3D Crop (ROI) & Metal Reduction (MAR)",
+    dicom_sec_print: "3D Reconstruction & Printable Models",
   },
 };
 
@@ -1121,6 +1141,12 @@ export function applyDomTranslations(lang = currentLang) {
   });
   document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
     el.setAttribute("placeholder", t(el.dataset.i18nPlaceholder, {}, lang));
+  });
+  document.querySelectorAll("[data-i18n-title]").forEach((el) => {
+    el.setAttribute("title", t(el.dataset.i18nTitle, {}, lang));
+  });
+  document.querySelectorAll("[data-i18n-aria-label]").forEach((el) => {
+    el.setAttribute("aria-label", t(el.dataset.i18nAriaLabel, {}, lang));
   });
   const langBtn = document.getElementById("btn-toggle-lang");
   if (langBtn) {

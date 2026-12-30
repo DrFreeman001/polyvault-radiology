@@ -23,9 +23,9 @@
       <div class="brand-header">
         <div class="brand-logo" aria-hidden="true">
           <svg viewBox="0 0 32 32" width="28" height="28" fill="none">
-            <polygon points="16,2 29,9.5 29,22.5 16,30 3,22.5 3,9.5" stroke="#38bdf8" stroke-width="2.2" fill="rgba(56,189,248,0.14)"/>
-            <polyline points="3,9.5 16,17 29,9.5" stroke="#38bdf8" stroke-width="1.8"/>
-            <line x1="16" y1="17" x2="16" y2="30" stroke="#6366f1" stroke-width="2"/>
+            <polygon points="16,2 29,9.5 29,22.5 16,30 3,22.5 3,9.5" stroke="var(--accent)" stroke-width="2.2" fill="var(--accent-glow)"/>
+            <polyline points="3,9.5 16,17 29,9.5" stroke="var(--accent)" stroke-width="1.8"/>
+            <line x1="16" y1="17" x2="16" y2="30" stroke="var(--accent-2)" stroke-width="2"/>
           </svg>
         </div>
         <div class="brand-text">
@@ -98,7 +98,7 @@
             <div id="sys-backup-status" class="v25-sys-meta" hidden></div>
             <button id="btn-sys-purge-glb" class="mini-btn full-width" data-i18n="v252_sys_purge_glb_btn">🧹 Purger cache 3D (.glb)</button>
             <div id="sys-cache-status" class="v25-sys-meta" hidden></div>
-            <button id="btn-sys-update-check" class="mini-btn full-width" data-i18n="v25_update_check_btn">🔄 Vérifier mises à jour (v1.0.1)</button>
+            <button id="btn-sys-update-check" class="mini-btn full-width" data-i18n="v25_update_check_btn">🔄 Vérifier mises à jour (v1.0.2)</button>
             <div id="sys-update-badge" class="v25-update-badge" hidden></div>
           </div>
         </div>
@@ -251,213 +251,266 @@
 
           <div id="inspector-dicom-section" class="inspector-section" hidden>
             <h3 data-i18n="dicom_title">🩻 Radiologie DICOM — Coupes MPR &amp; Volume 3D</h3>
-            <p class="muted" style="font-size:11px;margin:0 0 8px 0;" data-i18n="dicom_disclaimer">Visualisation locale de recherche/archivage — non certifiée CE MDR / FDA pour le diagnostic clinique.</p>
+            <p class="muted dicom-disclaimer" data-i18n="dicom_disclaimer">Visualisation locale de recherche/archivage — non certifiée CE MDR / FDA pour le diagnostic clinique.</p>
             <label class="field-label" for="dicom-preset-select" data-i18n="dicom_preset_label">Fenêtrage Hounsfield (WL / WW)</label>
             <select id="dicom-preset-select" class="input-ctrl full-width"></select>
-            <div class="draco-grid-2" style="margin-top:6px;">
+            <div class="dicom-window-grid">
               <div>
                 <label class="field-label" for="dicom-wl-input">WL (HU)</label>
-                <input id="dicom-wl-input" type="number" class="input-ctrl full-width" value="800" step="20" />
+                <input id="dicom-wl-input" type="number" class="input-ctrl full-width tabular-nums" value="800" step="20" />
               </div>
               <div>
                 <label class="field-label" for="dicom-ww-input">WW (HU)</label>
-                <input id="dicom-ww-input" type="number" class="input-ctrl full-width" value="2500" step="50" />
+                <input id="dicom-ww-input" type="number" class="input-ctrl full-width tabular-nums" value="2500" step="50" />
               </div>
             </div>
+            <div class="dicom-sharpness-row" data-i18n-title="dicom_sharpness_tooltip">
+              <div class="dicom-sharpness-head">
+                <label class="check-inline">
+                  <input type="checkbox" id="chk-dicom-sharpness" checked />
+                  <span data-i18n="dicom_sharpness_auto">Auto-Netteté (Anti-Halo)</span>
+                </label>
+                <span id="dicom-sharpness-val" class="dicom-sharpness-val tabular-nums">65%</span>
+              </div>
+              <input id="dicom-sharpness-slider" type="range" min="0" max="100" value="65" step="5" data-i18n-aria-label="dicom_sharpness_label" aria-label="Netteté CBCT" />
+              <label class="check-inline dicom-metal-guard-row">
+                <input type="checkbox" id="chk-dicom-metal-guard" checked />
+                <span data-i18n="dicom_metal_guard">Protection Halo Métallique</span>
+              </label>
+            </div>
             <div class="dicom-mpr-grid">
-              <div class="dicom-slice-card">
-                <img id="dicom-img-axial" class="dicom-slice-img" alt="Axial MPR" />
+              <div class="dicom-slice-card" data-plane="axial">
+                <div class="dicom-slice-frame">
+                  <img id="dicom-img-axial" class="dicom-slice-img" alt="Axial MPR" />
+                  <div class="dicom-slice-loading" hidden data-i18n="dicom_slice_loading">Chargement de la coupe…</div>
+                  <div class="dicom-slice-error" hidden>
+                    <span data-i18n="dicom_slice_error">Échec du chargement de la coupe</span>
+                    <button type="button" class="btn-secondary dicom-retry-btn" data-retry-plane="axial" data-i18n="dicom_slice_retry">Réessayer</button>
+                  </div>
+                </div>
                 <div class="dicom-slice-ctrl">
-                  <span id="dicom-lbl-axial">Axial</span>
+                  <span id="dicom-lbl-axial" class="tabular-nums">Axial</span>
                   <input id="dicom-slider-axial" type="range" min="0" max="1" value="0" />
                 </div>
               </div>
-              <div class="dicom-slice-card">
-                <img id="dicom-img-coronal" class="dicom-slice-img" alt="Coronal MPR" />
+              <div class="dicom-slice-card" data-plane="coronal">
+                <div class="dicom-slice-frame">
+                  <img id="dicom-img-coronal" class="dicom-slice-img" alt="Coronal MPR" />
+                  <div class="dicom-slice-loading" hidden data-i18n="dicom_slice_loading">Chargement de la coupe…</div>
+                  <div class="dicom-slice-error" hidden>
+                    <span data-i18n="dicom_slice_error">Échec du chargement de la coupe</span>
+                    <button type="button" class="btn-secondary dicom-retry-btn" data-retry-plane="coronal" data-i18n="dicom_slice_retry">Réessayer</button>
+                  </div>
+                </div>
                 <div class="dicom-slice-ctrl">
-                  <span id="dicom-lbl-coronal">Coronal</span>
+                  <span id="dicom-lbl-coronal" class="tabular-nums">Coronal</span>
                   <input id="dicom-slider-coronal" type="range" min="0" max="1" value="0" />
                 </div>
               </div>
-              <div class="dicom-slice-card">
-                <img id="dicom-img-sagittal" class="dicom-slice-img" alt="Sagittal MPR" />
+              <div class="dicom-slice-card" data-plane="sagittal">
+                <div class="dicom-slice-frame">
+                  <img id="dicom-img-sagittal" class="dicom-slice-img" alt="Sagittal MPR" />
+                  <div class="dicom-slice-loading" hidden data-i18n="dicom_slice_loading">Chargement de la coupe…</div>
+                  <div class="dicom-slice-error" hidden>
+                    <span data-i18n="dicom_slice_error">Échec du chargement de la coupe</span>
+                    <button type="button" class="btn-secondary dicom-retry-btn" data-retry-plane="sagittal" data-i18n="dicom_slice_retry">Réessayer</button>
+                  </div>
+                </div>
                 <div class="dicom-slice-ctrl">
-                  <span id="dicom-lbl-sagittal">Sagittal</span>
+                  <span id="dicom-lbl-sagittal" class="tabular-nums">Sagittal</span>
                   <input id="dicom-slider-sagittal" type="range" min="0" max="1" value="0" />
                 </div>
               </div>
             </div>
-            <div id="dicom-raycast-box" class="dicom-roi-box" style="margin-top:8px;padding:8px;border:1px solid var(--border-subtle);border-radius:8px;">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;">
-                <strong style="font-size:12px;" data-i18n="dicom_raycast_title">🧊 Aperçu Volume 3D (Raycast / MIP)</strong>
-                <select id="dicom-raycast-mode" class="input-ctrl" style="width:auto;font-size:11px;padding:2px 6px;">
-                  <option value="composite" data-i18n="dicom_raycast_composite">Translucide (Os + Tissus)</option>
-                  <option value="mip" data-i18n="dicom_raycast_mip">MIP (Intensité Max)</option>
-                </select>
-              </div>
-              <img id="dicom-img-raycast" class="dicom-slice-img" alt="3D Volume Raycast" style="width:100%;max-height:200px;object-fit:contain;border-radius:6px;display:block;margin-bottom:6px;" />
-              <div class="draco-grid-2" style="gap:6px;">
-                <div>
-                  <label class="field-label" for="dicom-raycast-azimuth" style="font-size:11px;">
-                    <span data-i18n="dicom_raycast_az">Azimut</span> <span id="dicom-lbl-raycast-az">35°</span>
-                  </label>
-                  <input id="dicom-raycast-azimuth" type="range" min="0" max="360" value="35" step="5" style="width:100%;" />
+            <details id="dicom-raycast-box" class="dicom-details">
+              <summary data-i18n="dicom_sec_raycast">Aperçu Volume 3D (Raycast / MIP &amp; PV3V)</summary>
+              <div class="dicom-details-body">
+                <div class="dicom-flex-between">
+                  <strong class="dicom-sub-title" data-i18n="dicom_raycast_title">🧊 Aperçu Volume 3D (Raycast / MIP)</strong>
+                  <select id="dicom-raycast-mode" class="input-ctrl dicom-compact-select">
+                    <option value="composite" data-i18n="dicom_raycast_composite">Translucide (Os + Tissus)</option>
+                    <option value="mip" data-i18n="dicom_raycast_mip">MIP (Intensité Max)</option>
+                  </select>
                 </div>
-                <div>
-                  <label class="field-label" for="dicom-raycast-elevation" style="font-size:11px;">
-                    <span data-i18n="dicom_raycast_el">Élévation</span> <span id="dicom-lbl-raycast-el">20°</span>
-                  </label>
-                  <input id="dicom-raycast-elevation" type="range" min="-60" max="60" value="20" step="5" style="width:100%;" />
-                </div>
-              </div>
-              <div style="margin-top:8px;padding-top:6px;border-top:1px solid var(--border-subtle);">
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px;">
-                  <strong style="font-size:11.5px;" data-i18n="dicom_vol3d_title">🌐 Volume 3D Interactif (PV3V)</strong>
-                  <button id="btn-dicom-load-vol3d" class="btn-secondary" style="padding:2px 8px;font-size:11px;" data-i18n="dicom_vol3d_load_btn">Charger brique 3D</button>
-                </div>
-                <canvas id="dicom-vol3d-canvas" width="240" height="180" style="width:100%;height:180px;border-radius:6px;background:#080d18;display:none;cursor:grab;"></canvas>
-                <div id="dicom-vol3d-status" class="muted" style="font-size:11px;margin-top:4px;"></div>
-              </div>
-            </div>
-            <div class="dicom-roi-box" style="margin-top:8px;padding:8px;border:1px solid var(--border-subtle);border-radius:8px;">
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-                <strong style="font-size:12px;" data-i18n="dicom_roi_title">📦 Recadrage 3D (ROI)</strong>
-                <button id="btn-dicom-roi-reset" class="btn-secondary" style="padding:2px 8px;font-size:11px;" data-i18n="dicom_roi_reset">Réinitialiser</button>
-              </div>
-              <div class="draco-grid-2" style="gap:6px;">
-                <div>
-                  <label class="field-label" style="font-size:11px;">X min / max (%)</label>
-                  <div style="display:flex;gap:4px;">
-                    <input id="dicom-roi-x0" type="number" min="0" max="90" value="0" step="5" class="input-ctrl" style="width:50%;" />
-                    <input id="dicom-roi-x1" type="number" min="10" max="100" value="100" step="5" class="input-ctrl" style="width:50%;" />
+                <div class="dicom-slice-frame dicom-raycast-frame">
+                  <img id="dicom-img-raycast" class="dicom-slice-img dicom-raycast-img" alt="3D Volume Raycast" />
+                  <div class="dicom-slice-loading" hidden data-i18n="dicom_slice_loading">Chargement de la coupe…</div>
+                  <div class="dicom-slice-error" hidden>
+                    <span data-i18n="dicom_slice_error">Échec du chargement de la coupe</span>
+                    <button type="button" class="btn-secondary dicom-retry-btn" data-retry-plane="raycast" data-i18n="dicom_slice_retry">Réessayer</button>
                   </div>
                 </div>
-                <div>
-                  <label class="field-label" style="font-size:11px;">Y min / max (%)</label>
-                  <div style="display:flex;gap:4px;">
-                    <input id="dicom-roi-y0" type="number" min="0" max="90" value="0" step="5" class="input-ctrl" style="width:50%;" />
-                    <input id="dicom-roi-y1" type="number" min="10" max="100" value="100" step="5" class="input-ctrl" style="width:50%;" />
-                  </div>
-                </div>
-                <div style="grid-column:span 2;">
-                  <label class="field-label" style="font-size:11px;">Z min / max (%)</label>
-                  <div style="display:flex;gap:4px;">
-                    <input id="dicom-roi-z0" type="number" min="0" max="90" value="0" step="5" class="input-ctrl" style="width:50%;" />
-                    <input id="dicom-roi-z1" type="number" min="10" max="100" value="100" step="5" class="input-ctrl" style="width:50%;" />
-                  </div>
-                </div>
-              </div>
-              <label class="check-inline" style="margin-top:6px;">
-                <input type="checkbox" id="chk-dicom-mar" checked />
-                <span data-i18n="dicom_mar_opt">✨ Réduire les artéfacts métalliques dentaires (MAR)</span>
-              </label>
-            </div>
-            <div class="inline-form" style="margin-top:8px;">
-              <input id="dicom-iso-hu" type="number" class="input-ctrl" value="350" step="25" aria-label="HU Threshold" />
-              <button id="btn-dicom-rebuild-3d" class="btn-primary" data-i18n="dicom_rebuild_3d">🦴 Reconstruire 3D</button>
-            </div>
-
-            <hr style="border:0;border-top:1px solid var(--border-subtle);margin:12px 0;" />
-            <h4 style="margin:0 0 6px 0;font-size:12.5px;" data-i18n="dicom_print_title">🖨️ Générateur 3D Imprimable (Crâne &amp; Rachis PLA + TPU)</h4>
-            <label class="field-label" for="dicom-print-mode" data-i18n="dicom_print_mode_label">Mode anatomique</label>
-            <select id="dicom-print-mode" class="input-ctrl full-width">
-              <option value="bone_only" data-i18n="dicom_mode_bone">🦴 Crâne / Os seul Prêt-à-Imprimer (.stl)</option>
-              <option value="biomechanical_3mf" data-i18n="dicom_mode_biomech">🧬 Rachis / Articulation Monobloc PLA + TPU (.3mf X2D)</option>
-            </select>
-            <div class="draco-grid-2" style="margin-top:6px;">
-              <div>
-                <label class="field-label" for="dicom-thresh-mode" data-i18n="dicom_thresh_mode_label">Seuillage</label>
-                <select id="dicom-thresh-mode" class="input-ctrl full-width">
-                  <option value="hu" data-i18n="dicom_thresh_hu">HU Calibré (CT)</option>
-                  <option value="adaptive" data-i18n="dicom_thresh_adaptive">Auto-Adaptatif (CBCT)</option>
-                </select>
-              </div>
-              <div>
-                <label class="field-label" for="dicom-max-bones" data-i18n="dicom_max_bones_label">Nb max d'os</label>
-                <input id="dicom-max-bones" type="number" min="1" max="64" value="1" class="input-ctrl full-width" />
-              </div>
-            </div>
-            <div id="dicom-biomech-opts" hidden style="margin-top:8px;display:flex;flex-direction:column;gap:4px;">
-              <label class="check-inline">
-                <input type="checkbox" id="chk-dicom-discs" checked />
-                <span data-i18n="dicom_opt_discs">Disques &amp; Cartilages articulaires (TPU)</span>
-              </label>
-              <label class="check-inline">
-                <input type="checkbox" id="chk-dicom-tendons" checked />
-                <span data-i18n="dicom_opt_tendons">Tendons &amp; Ligaments procéduraux (TPU)</span>
-              </label>
-              <label class="check-inline">
-                <input type="checkbox" id="chk-dicom-anchors" checked />
-                <span data-i18n="dicom_opt_anchors">Ancrages mécaniques internes PLA↔TPU</span>
-              </label>
-              <div class="draco-grid-2" style="margin-top:6px;gap:6px;">
-                <div>
-                  <label class="field-label" for="dicom-disc-gap" data-i18n="dicom_disc_gap_label">Portée disques (mm)</label>
-                  <input id="dicom-disc-gap" type="number" min="2" max="20" step="0.5" value="8.0" class="input-ctrl full-width" />
-                </div>
-                <div>
-                  <label class="field-label" for="dicom-tendon-rad" data-i18n="dicom_tendon_rad_label">Rayon tendons (mm)</label>
-                  <input id="dicom-tendon-rad" type="number" min="0.8" max="5.0" step="0.2" value="1.8" class="input-ctrl full-width" />
-                </div>
-                <div style="grid-column:span 2;">
-                  <label class="field-label" for="dicom-anchor-clr" data-i18n="dicom_anchor_clr_label">Jeu mécanique ancrages X2D (mm)</label>
-                  <input id="dicom-anchor-clr" type="number" min="0" max="0.45" step="0.05" value="0.15" class="input-ctrl full-width" />
-                </div>
-              </div>
-            </div>
-            <div class="dicom-roi-box" style="margin-top:8px;padding:8px;border:1px solid var(--border-subtle);border-radius:8px;">
-              <label class="check-inline">
-                <input type="checkbox" id="chk-dicom-osteotomy" />
-                <span data-i18n="dicom_osteotomy_opt">✂️ Coupe d'ostéotomie planaire 3D</span>
-              </label>
-              <div id="dicom-osteotomy-opts" hidden style="margin-top:6px;">
-                <div class="draco-grid-2" style="gap:6px;">
+                <div class="dicom-window-grid">
                   <div>
-                    <label class="field-label" for="dicom-osteotomy-axis" data-i18n="dicom_osteotomy_axis_label">Axe de coupe</label>
-                    <select id="dicom-osteotomy-axis" class="input-ctrl full-width">
-                      <option value="z">Z (Axial)</option>
-                      <option value="y">Y (Coronal)</option>
-                      <option value="x">X (Sagittal)</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label class="field-label" for="dicom-osteotomy-side" data-i18n="dicom_osteotomy_side_label">Côté conservé</label>
-                    <select id="dicom-osteotomy-side" class="input-ctrl full-width">
-                      <option value="below" data-i18n="dicom_osteotomy_lower">Inférieur (&lt; %)</option>
-                      <option value="above" data-i18n="dicom_osteotomy_upper">Supérieur (&gt; %)</option>
-                      <option value="both" data-i18n="dicom_osteotomy_both">Les deux moitiés</option>
-                    </select>
-                  </div>
-                  <div style="grid-column:span 2;">
-                    <label class="field-label" for="dicom-osteotomy-connectors" data-i18n="dicom_osteotomy_conn_label">Connecteurs d'assemblage</label>
-                    <select id="dicom-osteotomy-connectors" class="input-ctrl full-width">
-                      <option value="none" data-i18n="dicom_osteotomy_conn_none">Aucun</option>
-                      <option value="pins" data-i18n="dicom_osteotomy_conn_pins">Pions d'alignement (Pins)</option>
-                      <option value="magnets" data-i18n="dicom_osteotomy_conn_magnets">Logements aimants 5x2 mm</option>
-                    </select>
-                  </div>
-                  <div style="grid-column:span 2;">
-                    <label class="field-label" for="dicom-osteotomy-pos">
-                      <span data-i18n="dicom_osteotomy_pos_label">Position du plan</span> (<span id="dicom-osteotomy-pos-val">50</span>%)
+                    <label class="field-label" for="dicom-raycast-azimuth">
+                      <span data-i18n="dicom_raycast_az">Azimut</span> <span id="dicom-lbl-raycast-az" class="tabular-nums">35°</span>
                     </label>
-                    <input id="dicom-osteotomy-pos" type="range" min="10" max="90" value="50" step="5" style="width:100%;" />
+                    <input id="dicom-raycast-azimuth" type="range" min="0" max="360" value="35" step="5" class="full-width" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="dicom-raycast-elevation">
+                      <span data-i18n="dicom_raycast_el">Élévation</span> <span id="dicom-lbl-raycast-el" class="tabular-nums">20°</span>
+                    </label>
+                    <input id="dicom-raycast-elevation" type="range" min="-60" max="60" value="20" step="5" class="full-width" />
                   </div>
                 </div>
+                <div class="dicom-vol3d-block">
+                  <div class="dicom-flex-between">
+                    <strong class="dicom-sub-title" data-i18n="dicom_vol3d_title">🌐 Volume 3D Interactif (PV3V)</strong>
+                    <button id="btn-dicom-load-vol3d" class="btn-secondary dicom-compact-btn" data-i18n="dicom_vol3d_load_btn">Charger brique 3D</button>
+                  </div>
+                  <canvas id="dicom-vol3d-canvas" width="240" height="180" class="dicom-vol3d-canvas"></canvas>
+                  <div id="dicom-vol3d-status" class="muted dicom-meta-note"></div>
+                </div>
               </div>
-              <label class="check-inline" style="margin-top:6px;">
-                <input type="checkbox" id="chk-dicom-anon-base" />
-                <span data-i18n="dicom_anon_base_opt">🏷️ Socle biseauté ANON 1:1 mm + encoche 10 mm</span>
-              </label>
-              <div id="dicom-anon-base-opts" hidden style="margin-top:6px;">
-                <label class="field-label" for="dicom-anon-label" data-i18n="dicom_anon_label_field">Étiquette gravée (Zéro-PHI, A-Z0-9-)</label>
-                <input id="dicom-anon-label" type="text" maxlength="14" class="input-ctrl full-width" placeholder="ANON-XXXX" />
+            </details>
+            <details class="dicom-details">
+              <summary data-i18n="dicom_sec_roi">Recadrage 3D (ROI) &amp; Réduction Métal (MAR)</summary>
+              <div class="dicom-details-body">
+                <div class="dicom-flex-between">
+                  <strong class="dicom-sub-title" data-i18n="dicom_roi_title">📦 Recadrage 3D (ROI)</strong>
+                  <button id="btn-dicom-roi-reset" class="btn-secondary dicom-compact-btn" data-i18n="dicom_roi_reset">Réinitialiser</button>
+                </div>
+                <div class="dicom-window-grid">
+                  <div>
+                    <label class="field-label">X min / max (%)</label>
+                    <div class="dicom-pair-row">
+                      <input id="dicom-roi-x0" type="number" min="0" max="90" value="0" step="5" class="input-ctrl tabular-nums" />
+                      <input id="dicom-roi-x1" type="number" min="10" max="100" value="100" step="5" class="input-ctrl tabular-nums" />
+                    </div>
+                  </div>
+                  <div>
+                    <label class="field-label">Y min / max (%)</label>
+                    <div class="dicom-pair-row">
+                      <input id="dicom-roi-y0" type="number" min="0" max="90" value="0" step="5" class="input-ctrl tabular-nums" />
+                      <input id="dicom-roi-y1" type="number" min="10" max="100" value="100" step="5" class="input-ctrl tabular-nums" />
+                    </div>
+                  </div>
+                  <div class="dicom-span-2">
+                    <label class="field-label">Z min / max (%)</label>
+                    <div class="dicom-pair-row">
+                      <input id="dicom-roi-z0" type="number" min="0" max="90" value="0" step="5" class="input-ctrl tabular-nums" />
+                      <input id="dicom-roi-z1" type="number" min="10" max="100" value="100" step="5" class="input-ctrl tabular-nums" />
+                    </div>
+                  </div>
+                </div>
+                <label class="check-inline dicom-mt-sm">
+                  <input type="checkbox" id="chk-dicom-mar" checked />
+                  <span data-i18n="dicom_mar_opt">✨ Réduire les artéfacts métalliques dentaires (MAR)</span>
+                </label>
               </div>
-            </div>
-            <button id="btn-dicom-build-printable" class="btn-primary full-width" style="margin-top:8px;" data-i18n="dicom_build_btn">⚡ Générer le modèle imprimable</button>
-            <div id="dicom-print-result-box" class="ai-summary-box" hidden style="margin-top:8px;"></div>
-            <button id="btn-dicom-export-anon" class="btn-secondary full-width" style="margin-top:8px;" data-i18n="dicom_export_anon_btn">🛡️ Exporter copie DICOM anonymisée</button>
-            <button id="btn-dicom-dentavault-handoff" class="btn-secondary full-width" style="margin-top:6px;" data-i18n="dicom_dentavault_btn">🦷 Envoyer vers DentaVault 3D (Zéro-PHI)</button>
-            <div id="dicom-dentavault-status" class="ai-summary-box" hidden style="margin-top:6px;"></div>
+            </details>
+            <details class="dicom-details">
+              <summary data-i18n="dicom_sec_print">Reconstruction 3D &amp; Modèles Imprimables</summary>
+              <div class="dicom-details-body">
+                <div class="inline-form">
+                  <input id="dicom-iso-hu" type="number" class="input-ctrl tabular-nums" value="350" step="25" aria-label="HU Threshold" />
+                  <button id="btn-dicom-rebuild-3d" class="btn-primary" data-i18n="dicom_rebuild_3d">🦴 Reconstruire 3D</button>
+                </div>
+
+                <hr class="dicom-divider" />
+                <h4 class="dicom-sub-title" data-i18n="dicom_print_title">🖨️ Générateur 3D Imprimable (Crâne &amp; Rachis PLA + TPU)</h4>
+                <label class="field-label" for="dicom-print-mode" data-i18n="dicom_print_mode_label">Mode anatomique</label>
+                <select id="dicom-print-mode" class="input-ctrl full-width">
+                  <option value="bone_only" data-i18n="dicom_mode_bone">🦴 Crâne / Os seul Prêt-à-Imprimer (.stl)</option>
+                  <option value="biomechanical_3mf" data-i18n="dicom_mode_biomech">🧬 Rachis / Articulation Monobloc PLA + TPU (.3mf X2D)</option>
+                </select>
+                <div class="dicom-window-grid">
+                  <div>
+                    <label class="field-label" for="dicom-thresh-mode" data-i18n="dicom_thresh_mode_label">Seuillage</label>
+                    <select id="dicom-thresh-mode" class="input-ctrl full-width">
+                      <option value="hu" data-i18n="dicom_thresh_hu">HU Calibré (CT)</option>
+                      <option value="adaptive" data-i18n="dicom_thresh_adaptive">Auto-Adaptatif (CBCT)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label" for="dicom-max-bones" data-i18n="dicom_max_bones_label">Nb max d'os</label>
+                    <input id="dicom-max-bones" type="number" min="1" max="64" value="1" class="input-ctrl full-width tabular-nums" />
+                  </div>
+                </div>
+                <div id="dicom-biomech-opts" hidden class="dicom-stack-sm">
+                  <label class="check-inline">
+                    <input type="checkbox" id="chk-dicom-discs" checked />
+                    <span data-i18n="dicom_opt_discs">Disques &amp; Cartilages articulaires (TPU)</span>
+                  </label>
+                  <label class="check-inline">
+                    <input type="checkbox" id="chk-dicom-tendons" checked />
+                    <span data-i18n="dicom_opt_tendons">Tendons &amp; Ligaments procéduraux (TPU)</span>
+                  </label>
+                  <label class="check-inline">
+                    <input type="checkbox" id="chk-dicom-anchors" checked />
+                    <span data-i18n="dicom_opt_anchors">Ancrages mécaniques internes PLA↔TPU</span>
+                  </label>
+                  <div class="dicom-window-grid">
+                    <div>
+                      <label class="field-label" for="dicom-disc-gap" data-i18n="dicom_disc_gap_label">Portée disques (mm)</label>
+                      <input id="dicom-disc-gap" type="number" min="2" max="20" step="0.5" value="8.0" class="input-ctrl full-width tabular-nums" />
+                    </div>
+                    <div>
+                      <label class="field-label" for="dicom-tendon-rad" data-i18n="dicom_tendon_rad_label">Rayon tendons (mm)</label>
+                      <input id="dicom-tendon-rad" type="number" min="0.8" max="5.0" step="0.2" value="1.8" class="input-ctrl full-width tabular-nums" />
+                    </div>
+                    <div class="dicom-span-2">
+                      <label class="field-label" for="dicom-anchor-clr" data-i18n="dicom_anchor_clr_label">Jeu mécanique ancrages X2D (mm)</label>
+                      <input id="dicom-anchor-clr" type="number" min="0" max="0.45" step="0.05" value="0.15" class="input-ctrl full-width tabular-nums" />
+                    </div>
+                  </div>
+                </div>
+                <div class="dicom-roi-box dicom-mt-sm">
+                  <label class="check-inline">
+                    <input type="checkbox" id="chk-dicom-osteotomy" />
+                    <span data-i18n="dicom_osteotomy_opt">✂️ Coupe d'ostéotomie planaire 3D</span>
+                  </label>
+                  <div id="dicom-osteotomy-opts" hidden class="dicom-mt-sm">
+                    <div class="dicom-window-grid">
+                      <div>
+                        <label class="field-label" for="dicom-osteotomy-axis" data-i18n="dicom_osteotomy_axis_label">Axe de coupe</label>
+                        <select id="dicom-osteotomy-axis" class="input-ctrl full-width">
+                          <option value="z">Z (Axial)</option>
+                          <option value="y">Y (Coronal)</option>
+                          <option value="x">X (Sagittal)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label class="field-label" for="dicom-osteotomy-side" data-i18n="dicom_osteotomy_side_label">Côté conservé</label>
+                        <select id="dicom-osteotomy-side" class="input-ctrl full-width">
+                          <option value="below" data-i18n="dicom_osteotomy_lower">Inférieur (&lt; %)</option>
+                          <option value="above" data-i18n="dicom_osteotomy_upper">Supérieur (&gt; %)</option>
+                          <option value="both" data-i18n="dicom_osteotomy_both">Les deux moitiés</option>
+                        </select>
+                      </div>
+                      <div class="dicom-span-2">
+                        <label class="field-label" for="dicom-osteotomy-connectors" data-i18n="dicom_osteotomy_conn_label">Connecteurs d'assemblage</label>
+                        <select id="dicom-osteotomy-connectors" class="input-ctrl full-width">
+                          <option value="none" data-i18n="dicom_osteotomy_conn_none">Aucun</option>
+                          <option value="pins" data-i18n="dicom_osteotomy_conn_pins">Pions d'alignement (Pins)</option>
+                          <option value="magnets" data-i18n="dicom_osteotomy_conn_magnets">Logements aimants 5x2 mm</option>
+                        </select>
+                      </div>
+                      <div class="dicom-span-2">
+                        <label class="field-label" for="dicom-osteotomy-pos">
+                          <span data-i18n="dicom_osteotomy_pos_label">Position du plan</span> (<span id="dicom-osteotomy-pos-val" class="tabular-nums">50</span>%)
+                        </label>
+                        <input id="dicom-osteotomy-pos" type="range" min="10" max="90" value="50" step="5" class="full-width" />
+                      </div>
+                    </div>
+                  </div>
+                  <label class="check-inline dicom-mt-sm">
+                    <input type="checkbox" id="chk-dicom-anon-base" />
+                    <span data-i18n="dicom_anon_base_opt">🏷️ Socle biseauté ANON 1:1 mm + encoche 10 mm</span>
+                  </label>
+                  <div id="dicom-anon-base-opts" hidden class="dicom-mt-sm">
+                    <label class="field-label" for="dicom-anon-label" data-i18n="dicom_anon_label_field">Étiquette gravée (Zéro-PHI, A-Z0-9-)</label>
+                    <input id="dicom-anon-label" type="text" maxlength="14" class="input-ctrl full-width" placeholder="ANON-XXXX" />
+                  </div>
+                </div>
+                <button id="btn-dicom-build-printable" class="btn-primary full-width dicom-mt-sm" data-i18n="dicom_build_btn">⚡ Générer le modèle imprimable</button>
+                <div id="dicom-print-result-box" class="ai-summary-box dicom-mt-sm" hidden></div>
+                <button id="btn-dicom-export-anon" class="btn-secondary full-width dicom-mt-sm" data-i18n="dicom_export_anon_btn">🛡️ Exporter copie DICOM anonymisée</button>
+                <button id="btn-dicom-dentavault-handoff" class="btn-secondary full-width dicom-mt-sm" data-i18n="dicom_dentavault_btn">🦷 Envoyer vers DentaVault 3D (Zéro-PHI)</button>
+                <div id="dicom-dentavault-status" class="ai-summary-box dicom-mt-sm" hidden></div>
+              </div>
+            </details>
           </div>
 
           <div class="inspector-section">

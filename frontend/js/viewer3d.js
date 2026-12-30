@@ -5,6 +5,22 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
+const VIEWER_COLORS = {
+  backgroundDark: 0x0b0f19,
+  backgroundLight: 0x0b0f19,
+  keyLight: 0xfff7ed,
+  fillLight: 0x7dd3fc,
+  hemiSky: 0xdbeafe,
+  hemiGround: 0x0f172a,
+  gridCenter: 0x334155,
+  gridLines: 0x1e293b,
+  accent: 0x38bdf8,
+  success: 0x10b981,
+  danger: 0xef4444,
+  ghostFill: 0x22d3ee,
+  ghostEmissive: 0x0891b2,
+};
+
 const MATERIAL_PRESETS = {
   titanium: { color: 0x9fb3c8, metalness: 0.45, roughness: 0.34 },
   ceramic: { color: 0xe8eef5, metalness: 0.05, roughness: 0.25 },
@@ -27,7 +43,7 @@ export class Studio3DViewer {
     this.renderer.localClippingEnabled = true;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x0b0f19);
+    this.scene.background = new THREE.Color(VIEWER_COLORS.backgroundDark);
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -40,17 +56,17 @@ export class Studio3DViewer {
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.07;
 
-    const keyLight = new THREE.DirectionalLight(0xfff7ed, 1.8);
+    const keyLight = new THREE.DirectionalLight(VIEWER_COLORS.keyLight, 1.8);
     keyLight.position.set(100, 160, 110);
     this.scene.add(keyLight);
 
-    const fillLight = new THREE.DirectionalLight(0x7dd3fc, 0.75);
+    const fillLight = new THREE.DirectionalLight(VIEWER_COLORS.fillLight, 0.75);
     fillLight.position.set(-120, 60, -80);
     this.scene.add(fillLight);
 
-    this.scene.add(new THREE.HemisphereLight(0xdbeafe, 0x0f172a, 0.6));
+    this.scene.add(new THREE.HemisphereLight(VIEWER_COLORS.hemiSky, VIEWER_COLORS.hemiGround, 0.6));
 
-    this.gridHelper = new THREE.GridHelper(200, 20, 0x334155, 0x1e293b);
+    this.gridHelper = new THREE.GridHelper(200, 20, VIEWER_COLORS.gridCenter, VIEWER_COLORS.gridLines);
     this.scene.add(this.gridHelper);
 
     this.rootGroup = new THREE.Group();
@@ -98,9 +114,15 @@ export class Studio3DViewer {
     this.showGrid = true;
     this.running = false;
     this._rafId = 0;
+    this._loadGen = 0;
 
     this._onResize = () => this.resize();
     window.addEventListener("resize", this._onResize);
+    this._resizeObserver = null;
+    if (typeof ResizeObserver !== "undefined" && this.canvas.parentElement) {
+      this._resizeObserver = new ResizeObserver(() => this.resize());
+      this._resizeObserver.observe(this.canvas.parentElement);
+    }
 
     this._onPointerDown = (e) => {
       if (e.button !== undefined && e.button !== 0) return;
@@ -142,6 +164,10 @@ export class Studio3DViewer {
     this.setLayFlatMode(false);
     this.setMeasureMode(false);
     window.removeEventListener("resize", this._onResize);
+    if (this._resizeObserver) {
+      this._resizeObserver.disconnect();
+      this._resizeObserver = null;
+    }
     this.canvas.removeEventListener("pointerdown", this._onPointerDown);
     this.canvas.removeEventListener("pointerup", this._onPointerUp);
     this.clearModel();
@@ -167,6 +193,7 @@ export class Studio3DViewer {
   }
 
   clearModel() {
+    this._loadGen += 1;
     this.rootGroup.rotation.set(0, 0, 0);
     while (this.rootGroup.children.length > 0) {
       const obj = this.rootGroup.children.pop();
@@ -189,8 +216,15 @@ export class Studio3DViewer {
     this.clearGhostOverlay();
   }
 
+  setTheme(theme) {
+    const bg = theme === "light" ? VIEWER_COLORS.backgroundLight : VIEWER_COLORS.backgroundDark;
+    this.scene.background = new THREE.Color(bg);
+    this.renderer.render(this.scene, this.camera);
+  }
+
   async loadModel(model) {
     this.clearModel();
+    const gen = this._loadGen;
     this.resize();
     if (!model.can_render_3d) {
       return { loaded: false, reason: "Aperçu 3D non disponible pour ce format CAO/script (métadonnées et miniature disponibles)." };
@@ -198,8 +232,10 @@ export class Studio3DViewer {
 
     if (model.is_point_cloud) {
       const resp = await fetch(`/api/models/${model.id}/pointcloud.json`);
+      if (gen !== this._loadGen) return { loaded: false, stale: true };
       if (!resp.ok) throw new Error("Impossible de charger le nuage de points");
       const data = await resp.json();
+      if (gen !== this._loadGen) return { loaded: false, stale: true };
       const geom = new THREE.BufferGeometry();
       const pos = new Float32Array(data.positions);
       geom.setAttribute("position", new THREE.BufferAttribute(pos, 3));
@@ -210,7 +246,7 @@ export class Studio3DViewer {
         geom.setAttribute("color", new THREE.BufferAttribute(col, 3));
         matOpts.vertexColors = true;
       } else {
-        matOpts.color = 0x38bdf8;
+        matOpts.color = VIEWER_COLORS.accent;
       }
       const pts = new THREE.Points(geom, new THREE.PointsMaterial(matOpts));
       this._attachLoadedObject(pts);
@@ -218,6 +254,17 @@ export class Studio3DViewer {
     }
 
     const gltf = await this.gltfLoader.loadAsync(`/api/models/${model.id}/preview.glb`);
+    if (gen !== this._loadGen) return { loaded: false, stale: true };
+    this._attachLoadedObject(gltf.scene);
+    return { loaded: true };
+  }
+
+  async loadGlb(url) {
+    this.clearModel();
+    const gen = this._loadGen;
+    this.resize();
+    const gltf = await this.gltfLoader.loadAsync(url);
+    if (gen !== this._loadGen) return { loaded: false, stale: true };
     this._attachLoadedObject(gltf.scene);
     return { loaded: true };
   }
@@ -283,7 +330,7 @@ export class Studio3DViewer {
     this._soloIndex = null;
     this.explodePercent = 0;
 
-    this.bboxHelper = new THREE.Box3Helper(normBox, 0x38bdf8);
+    this.bboxHelper = new THREE.Box3Helper(normBox, VIEWER_COLORS.accent);
     this.bboxHelper.visible = this.showGrid;
     this.scene.add(this.bboxHelper);
 
@@ -388,7 +435,7 @@ export class Studio3DViewer {
       partW <= Number(printerSpec.dim_x) + 0.25 &&
       partD <= Number(printerSpec.dim_y) + 0.25 &&
       partH <= Number(printerSpec.dim_z) + 0.25;
-    const color = fits ? 0x10b981 : 0xef4444;
+    const color = fits ? VIEWER_COLORS.success : VIEWER_COLORS.danger;
 
     this.bedGroup = new THREE.Group();
 
@@ -545,7 +592,7 @@ export class Studio3DViewer {
       const markerRadius = Math.max(this.modelRadius * 0.018, 0.45);
       const sphereGeom = new THREE.SphereGeometry(markerRadius, 16, 16);
       const sphereMat = new THREE.MeshBasicMaterial({
-        color: 0x38bdf8,
+        color: VIEWER_COLORS.accent,
         depthTest: false,
         transparent: true,
         opacity: 0.95,
@@ -559,7 +606,7 @@ export class Studio3DViewer {
         const [ptA, ptB] = this._measurePoints;
         const lineGeom = new THREE.BufferGeometry().setFromPoints([ptA, ptB]);
         const lineMat = new THREE.LineBasicMaterial({
-          color: 0x38bdf8,
+          color: VIEWER_COLORS.accent,
           depthTest: false,
           transparent: true,
           opacity: 0.95,
@@ -661,8 +708,8 @@ export class Studio3DViewer {
     ghostObj.traverse((node) => {
       if (!node.isMesh) return;
       node.material = new THREE.MeshStandardMaterial({
-        color: 0x22d3ee,
-        emissive: 0x0891b2,
+        color: VIEWER_COLORS.ghostFill,
+        emissive: VIEWER_COLORS.ghostEmissive,
         emissiveIntensity: 0.3,
         metalness: 0.1,
         roughness: 0.35,
@@ -680,7 +727,7 @@ export class Studio3DViewer {
       if (mesh.geometry) {
         const edgeGeom = new THREE.EdgesGeometry(mesh.geometry, 28);
         const edgeMat = new THREE.LineBasicMaterial({
-          color: 0x22d3ee,
+          color: VIEWER_COLORS.ghostFill,
           opacity: 0.52,
           transparent: true,
           depthWrite: false,
@@ -730,6 +777,10 @@ export class Studio3DViewer {
   setXRay(enabled) {
     this.xray = enabled;
     this.applyAppearance();
+  }
+
+  setXray(enabled) {
+    this.setXRay(enabled);
   }
 
   setGridVisible(visible) {
