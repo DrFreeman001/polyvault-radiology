@@ -4752,6 +4752,7 @@ function setupDicomInspector(m) {
       const radAiDeviceSel = document.getElementById("rad-gpu-ai-select");
       const radGemModelInp = document.getElementById("rad-gemini-model");
       const radGemKeyInp = document.getElementById("rad-gemini-key");
+      const radLocalAgentInp = document.getElementById("rad-local-agent-url");
       const radSigmaIn = document.getElementById("rad-ai-sigma");
       const radSigmaVal = document.getElementById("rad-ai-sigma-val");
       if (radSigmaIn && radSigmaVal) {
@@ -4762,11 +4763,13 @@ function setupDicomInspector(m) {
         if (inv && radGpuPill) {
           const r = inv.active_renderer || {};
           const a = inv.active_ai || {};
-          radGpuPill.textContent = `⚡ ${r.adapter_name || "WebGL2"} · IA: ${a.label || "CPU"}${inv.ffdnet?.available ? " · FFDNet ✓" : ""}`;
+          const agyTag = inv.ai_studio?.agy_cli_available ? " · agy CLI ✓" : "";
+          radGpuPill.textContent = `⚡ ${r.adapter_name || "WebGL2"} · IA: ${a.label || "CPU"}${inv.ffdnet?.available ? " · FFDNet ✓" : ""}${agyTag}`;
         }
         if (inv && radAiDeviceSel && inv.config?.ai_device) radAiDeviceSel.value = inv.config.ai_device;
         if (aicfg && radGemModelInp) radGemModelInp.value = aicfg.image_model || "gemini-2.5-flash-image";
         if (aicfg && radGemKeyInp) radGemKeyInp.value = aicfg.api_key_masked || "";
+        if (aicfg && radLocalAgentInp) radLocalAgentInp.value = aicfg.local_agent_url || "http://127.0.0.1:7860";
       });
       const saveGpuAiBtn = document.getElementById("btn-rad-gpu-ai-save");
       if (saveGpuAiBtn) {
@@ -4777,6 +4780,7 @@ function setupDicomInspector(m) {
             await api.saveAiConfig({
               image_model: radGemModelInp?.value || "gemini-2.5-flash-image",
               api_key: radGemKeyInp?.value || "",
+              local_agent_url: radLocalAgentInp?.value || "http://127.0.0.1:7860",
             });
             showToast(t("toast_rad_gpu_ai_saved"));
           } catch (err) {

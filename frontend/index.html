@@ -430,7 +430,10 @@
                 <label class="field-label" for="rad-ai-mode" data-i18n="rad_ai_engine_label">Moteur d'amélioration</label>
                 <select id="rad-ai-mode" class="input-ctrl full-width">
                   <option value="local_directml" data-i18n="rad_ai_mode_local">⚡ GPU Local DirectML (FFDNet-Gray, 100 % hors-ligne)</option>
-                  <option value="gemini" data-i18n="rad_ai_mode_gemini">✨ Google Gemini Image (Illustratif opt-in)</option>
+                  <option value="local_gpu_2x" data-i18n="rad_ai_mode_local2x">⚡ GPU Local DirectML ×2 (Super-Résolution)</option>
+                  <option value="agy_cli" data-i18n="rad_ai_mode_agy">🚀 Antigravity CLI (Nano Banana Ultra — Illustratif opt-in)</option>
+                  <option value="local_agent" data-i18n="rad_ai_mode_local_agent">🖥️ Agent Local Diffusion (Forge / A1111 :7860)</option>
+                  <option value="gemini" data-i18n="rad_ai_mode_gemini">✨ Google Gemini Image API (Clé AI Studio)</option>
                 </select>
                 <label class="field-label" for="rad-ai-source" data-i18n="rad_ai_source_label">Source</label>
                 <select id="rad-ai-source" class="input-ctrl full-width">
@@ -483,6 +486,8 @@
                     <input id="rad-gemini-model" type="text" class="input-ctrl full-width" value="gemini-2.5-flash-image" />
                     <label class="field-label" for="rad-gemini-key" data-i18n="rad_gemini_key_label">Clé API Gemini (optionnel)</label>
                     <input id="rad-gemini-key" type="password" class="input-ctrl full-width" placeholder="AIza..." />
+                    <label class="field-label" for="rad-local-agent-url" data-i18n="ai_local_agent_url_label">URL Agent Local Diffusion (Forge / A1111)</label>
+                    <input id="rad-local-agent-url" type="text" class="input-ctrl full-width" value="http://127.0.0.1:7860" />
                     <button id="btn-rad-gpu-ai-save" type="button" class="btn-secondary full-width dicom-mt-sm" data-i18n="rad_gpu_ai_save_btn">💾 Enregistrer GPU &amp; Gemini</button>
                   </div>
                 </details>

@@ -200,3 +200,42 @@ def test_radiology_gpu_ai_http_endpoints_and_security(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_radiology_agy_cli_local_agent_and_2x_superres(tmp_path: Path) -> None:
+    import pytest
+
+    from backend.ai_studio import decode_data_url_image
+
+    sample = Image.fromarray(np.full((64, 64), 120, dtype=np.uint8), mode="L")
+    data_url = encode_image_data_url(sample, "PNG")
+
+    # 1. Local GPU 2x Super-Resolution
+    res2x = enhance_radiology_image(data_url, mode="local_gpu_2x", gpu_config_path=tmp_path / "gpu.json")
+    assert decode_data_url_image(res2x["image_data"]).size == (128, 128)
+    assert res2x["zero_phi"] is True
+
+    # 2. Local agent SSRF guard rejects non-loopback host
+    with pytest.raises(ValueError, match="loopback"):
+        enhance_radiology_image(data_url, mode="local_agent", local_agent_url="http://evil.example:7860")
+
+    # 3. Mocked Antigravity CLI (agy -p) subprocess
+    def _fake_subproc(cmd, cwd=None, **kwargs):
+        out_p = Path(cwd) / "output.png"
+        Image.fromarray(np.full((128, 128, 3), 205, dtype=np.uint8), mode="RGB").save(out_p, format="PNG")
+
+        class _P:
+            returncode = 0
+            stdout = json.dumps({"status": "SUCCESS", "response": str(out_p)})
+            stderr = ""
+
+        return _P()
+
+    with patch("backend.ai_studio.find_agy_cli", return_value="agy.exe"), patch(
+        "subprocess.run", side_effect=_fake_subproc
+    ):
+        res_agy = enhance_radiology_image(data_url, mode="agy_cli", preset="cinematic_anatomy")
+    assert res_agy["engine"] == "agy_cli_nano_banana"
+    assert res_agy["illustrative_only"] is True
+    assert res_agy["zero_phi"] is True
+    assert decode_data_url_image(res_agy["image_data"]).size == (128, 128)

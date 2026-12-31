@@ -32,6 +32,7 @@ from backend import thumbnails as _thumbnails_mod
 from backend.ai_studio import (
     RADIOLOGY_AI_PRESETS,
     enhance_radiology_image,
+    get_ai_studio_capabilities,
     load_ai_config,
     save_ai_config,
 )
@@ -557,6 +558,7 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
                 inv = detect_gpu_inventory(load_gpu_config(gpu_cfg_path), refresh=refresh)
                 inv["ai_presets"] = RADIOLOGY_AI_PRESETS
+                inv["ai_studio"] = get_ai_studio_capabilities(self.server.data_dir / "ai_config.json", gpu_cfg_path)
                 self._send_json(inv)
             elif path == "/api/dicom/ai-config":
                 self._send_json(load_ai_config(self.server.data_dir / "ai_config.json", mask_secret=True))
@@ -1395,16 +1397,24 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                         series, vol, plane=plane, index=idx, wl=wl, ww=ww, size=512
                     )
                     img_data = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+                req_mode = str(body.get("mode", "local_directml")).strip().lower()
+                if req_mode in ("agy_cli", "local_agent") and not self._is_loopback_client():
+                    self._send_json(
+                        {"error": "Refus de sécurité : agy_cli / local_agent réservé au poste local (loopback)"},
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
                 try:
                     res = enhance_radiology_image(
                         img_data,
-                        mode=str(body.get("mode", "local_directml")),
+                        mode=req_mode,
                         preset=str(body.get("preset", "cinematic_anatomy")),
                         sigma=float(body.get("sigma", 16.0)),
                         custom_prompt=str(body.get("custom_prompt", "")),
                         ai_config_path=self.server.data_dir / "ai_config.json",
                         gpu_config_path=self.server.data_dir / "gpu_config.json",
                         model_override=body.get("model_override"),
+                        local_agent_url=body.get("local_agent_url"),
                     )
                     self._send_json(res)
                 except ValueError as exc:

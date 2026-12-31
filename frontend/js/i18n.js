@@ -606,6 +606,10 @@ export const TRANSLATIONS = {
     toast_rad_gpu_ai_saved: "Réglages GPU & Gemini enregistrés !",
     toast_rad_ai_ok: "Image illustrative générée !",
     dicom_gpu2d_mode: "⚡ Rendu 2D GPU 16-bit (WebGL2 60 FPS)",
+    rad_ai_mode_local2x: "⚡ GPU Local DirectML ×2 (Super-Résolution)",
+    rad_ai_mode_agy: "🚀 Antigravity CLI (Nano Banana Ultra — Illustratif opt-in)",
+    rad_ai_mode_local_agent: "🖥️ Agent Local Diffusion (Forge / A1111 :7860)",
+    ai_local_agent_url_label: "URL Agent Local Diffusion (Forge / A1111)",
   },
   en: {
     page_title: "PolyVault Radiology — Medical 3D Imaging",
@@ -1188,6 +1192,10 @@ export const TRANSLATIONS = {
     toast_rad_gpu_ai_saved: "GPU & Gemini settings saved!",
     toast_rad_ai_ok: "Illustrative image generated!",
     dicom_gpu2d_mode: "⚡ 16-bit GPU 2D Mode (WebGL2 60 FPS)",
+    rad_ai_mode_local2x: "⚡ Local DirectML GPU 2× (Super-Resolution)",
+    rad_ai_mode_agy: "🚀 Antigravity CLI (Nano Banana Ultra — Opt-in illustrative)",
+    rad_ai_mode_local_agent: "🖥️ Local Diffusion Agent (Forge / A1111 :7860)",
+    ai_local_agent_url_label: "Local Diffusion Agent URL (Forge / A1111)",
   },
 };
 
