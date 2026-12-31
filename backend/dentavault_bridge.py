@@ -10,7 +10,11 @@ from typing import Any
 
 import pydicom
 
-from backend.dicom_anonymizer import anonymize_series_or_folder, compute_anon_patient_id
+from backend.dicom_anonymizer import (
+    anonymize_series_or_folder,
+    compute_anon_patient_id,
+    get_install_anon_salt,
+)
 from backend.dicom_engine import RADIOLOGY_DICOM_EXTS
 from backend.nifti_nrrd_loader import (
     is_nifti_nrrd_path,
@@ -40,7 +44,7 @@ def _make_unique_handoff_dir(inbox: Path, anon_id: str) -> Path:
     return cand
 
 
-def _resolve_dicom_anon_id(src: Path) -> tuple[str, str]:
+def _resolve_dicom_anon_id(src: Path, *, salt: str) -> tuple[str, str]:
     target_file: Path | None = None
     if src.is_file():
         target_file = src
@@ -52,7 +56,7 @@ def _resolve_dicom_anon_id(src: Path) -> tuple[str, str]:
     if target_file is None:
         raise ValueError(f"No readable DICOM file found in: {src}")
     ds = pydicom.dcmread(str(target_file), stop_before_pixels=True, force=True)
-    anon_id = compute_anon_patient_id(ds)
+    anon_id = compute_anon_patient_id(ds, salt=salt)
     modality = str(getattr(ds, "Modality", "CT") or "CT").upper()
     return anon_id, modality
 
@@ -60,6 +64,9 @@ def _resolve_dicom_anon_id(src: Path) -> tuple[str, str]:
 def export_anonymized_to_dentavault(
     source_path: Path,
     dentavault_inbox_dir: Path | None = None,
+    *,
+    salt: str | None = None,
+    data_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Export an anonymized DICOM series or stripped NIfTI/NRRD volume into DentaVault 3D inbox.
 
@@ -71,17 +78,22 @@ def export_anonymized_to_dentavault(
 
     inbox = Path(dentavault_inbox_dir).resolve() if dentavault_inbox_dir is not None else _default_dentavault_inbox().resolve()
     inbox.mkdir(parents=True, exist_ok=True)
+    eff_salt = salt if salt is not None else get_install_anon_salt(data_dir)
 
     exported_files = 0
     rel_files: list[str] = []
     shape_zyx: list[int] | None = None
     spacing_mm: list[float] | None = None
+    burned_in_warning = False
+    burned_in_files = 0
+    orientation_verified: bool | None = None
 
     if src.is_file() and is_nifti_nrrd_path(src):
         vol, spacing, meta = load_nifti_or_nrrd(src)
         anon_id = str(meta["anon_id"])
         modality = str(meta["modality"])
         source_format = str(meta["format"])
+        orientation_verified = bool(meta.get("orientation_verified", False))
         shape_zyx = [int(x) for x in vol.shape]
         spacing_mm = [round(float(x), 4) for x in spacing]
 
@@ -89,18 +101,20 @@ def export_anonymized_to_dentavault(
         ext = resolve_nifti_nrrd_ext(src)
         if ext in (".nii", ".nii.gz"):
             out_file = handoff_dir / f"{anon_id}.nii.gz"
-            write_stripped_nifti_gz(vol, spacing, out_file)
+            write_stripped_nifti_gz(vol, spacing, out_file, orientation_verified=orientation_verified)
         else:
             out_file = handoff_dir / f"{anon_id}.nrrd"
-            write_stripped_nrrd(vol, spacing, out_file, compress=True)
+            write_stripped_nrrd(vol, spacing, out_file, compress=True, orientation_verified=orientation_verified)
         exported_files = 1
         rel_files = [out_file.name]
     else:
-        anon_id, modality = _resolve_dicom_anon_id(src)
+        anon_id, modality = _resolve_dicom_anon_id(src, salt=eff_salt)
         source_format = "dicom"
         handoff_dir = _make_unique_handoff_dir(inbox, anon_id)
-        res = anonymize_series_or_folder(src, handoff_dir)
+        res = anonymize_series_or_folder(src, handoff_dir, salt=eff_salt)
         exported_files = int(res.get("exported_files", 0))
+        burned_in_warning = bool(res.get("burned_in_warning", False))
+        burned_in_files = int(res.get("burned_in_files", 0))
         if exported_files <= 0:
             raise ValueError("Failed to export any anonymized DICOM files for DentaVault handoff")
         rel_files = sorted(
@@ -110,6 +124,12 @@ def export_anonymized_to_dentavault(
         )
 
     # Strictly Zero-PHI manifest: never record raw source_path, original filenames, or patient info
+    phi_stripped = not burned_in_warning
+    warning_msg = (
+        "BurnedInAnnotation=YES detected; unredacted pixel text may still contain PHI"
+        if burned_in_warning
+        else ""
+    )
     manifest: dict[str, Any] = {
         "schema": "polyvault-dentavault-handoff-v1",
         "exported_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -118,8 +138,14 @@ def export_anonymized_to_dentavault(
         "modality": modality,
         "exported_files": exported_files,
         "files": rel_files,
-        "phi_stripped": True,
+        "phi_stripped": phi_stripped,
+        "burned_in_warning": burned_in_warning,
+        "burned_in_files": burned_in_files,
     }
+    if warning_msg:
+        manifest["warning"] = warning_msg
+    if orientation_verified is not None:
+        manifest["orientation_verified"] = orientation_verified
     if shape_zyx is not None:
         manifest["shape_zyx"] = shape_zyx
     if spacing_mm is not None:
@@ -135,4 +161,8 @@ def export_anonymized_to_dentavault(
         "manifest_path": str(manifest_path.resolve()),
         "exported_files": exported_files,
         "source_format": source_format,
+        "phi_stripped": phi_stripped,
+        "burned_in_warning": burned_in_warning,
+        "burned_in_files": burned_in_files,
+        "warning": warning_msg,
     }

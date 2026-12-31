@@ -28,6 +28,61 @@ const MATERIAL_PRESETS = {
   emerald: { color: 0x10b981, metalness: 0.25, roughness: 0.32 },
 };
 
+const MATERIAL_TEXTURE_KEYS = [
+  "map",
+  "normalMap",
+  "roughnessMap",
+  "metalnessMap",
+  "aoMap",
+  "emissiveMap",
+  "bumpMap",
+  "displacementMap",
+  "alphaMap",
+  "envMap",
+  "lightMap",
+  "specularMap",
+  "clearcoatMap",
+  "clearcoatRoughnessMap",
+  "clearcoatNormalMap",
+  "sheenColorMap",
+  "sheenRoughnessMap",
+  "transmissionMap",
+  "thicknessMap",
+  "iridescenceMap",
+  "iridescenceThicknessMap",
+  "anisotropyMap",
+];
+
+function disposeMaterial(material, disposedMats = new Set(), disposedTex = new Set()) {
+  if (!material) return;
+  const list = Array.isArray(material) ? material : [material];
+  for (const mat of list) {
+    if (!mat || disposedMats.has(mat)) continue;
+    disposedMats.add(mat);
+    for (const key of MATERIAL_TEXTURE_KEYS) {
+      const tex = mat[key];
+      if (tex && !disposedTex.has(tex)) {
+        disposedTex.add(tex);
+        tex.dispose?.();
+      }
+    }
+    mat.dispose?.();
+  }
+}
+
+function disposeObjectTree(root, disposedGeoms = new Set(), disposedMats = new Set(), disposedTex = new Set()) {
+  if (!root) return;
+  root.traverse?.((node) => {
+    if (node.geometry && !disposedGeoms.has(node.geometry)) {
+      disposedGeoms.add(node.geometry);
+      node.geometry.dispose?.();
+    }
+    if (node.material) {
+      disposeMaterial(node.material, disposedMats, disposedTex);
+    }
+  });
+}
+
 export class Studio3DViewer {
   constructor(canvas) {
     this.canvas = canvas;
@@ -45,9 +100,9 @@ export class Studio3DViewer {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(VIEWER_COLORS.backgroundDark);
 
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    pmrem.dispose();
+    this._envRenderTarget = null;
+    this._contextLost = false;
+    this._initEnvironment();
 
     this.camera = new THREE.PerspectiveCamera(42, 1, 0.1, 10000);
     this.camera.position.set(120, 90, 120);
@@ -107,6 +162,9 @@ export class Studio3DViewer {
     this._onControlsChange = null;
 
     this.originalMaterials = new Map();
+    this.activeOriginalMaterials = new Map();
+    this.originalMaterialState = new Map();
+    this.presetMaterials = new Map();
     this.materialMode = "original";
     this.wireframe = false;
     this.xray = false;
@@ -131,21 +189,54 @@ export class Studio3DViewer {
     this._onPointerUp = (e) => this._handleCanvasClick(e);
     this.canvas.addEventListener("pointerdown", this._onPointerDown);
     this.canvas.addEventListener("pointerup", this._onPointerUp);
+
+    this._onContextLost = (e) => {
+      e.preventDefault();
+      this._contextLost = true;
+      this.stop();
+    };
+    this._onContextRestored = () => {
+      this._contextLost = false;
+      this._initEnvironment();
+      this.applyAppearance();
+      this.resize();
+      this.start();
+    };
+    this.canvas.addEventListener("webglcontextlost", this._onContextLost, false);
+    this.canvas.addEventListener("webglcontextrestored", this._onContextRestored, false);
+  }
+
+  _initEnvironment() {
+    if (this._envRenderTarget) {
+      this._envRenderTarget.dispose?.();
+      this._envRenderTarget = null;
+    }
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    const roomEnv = new RoomEnvironment();
+    this._envRenderTarget = pmrem.fromScene(roomEnv, 0.04);
+    this.scene.environment = this._envRenderTarget.texture;
+    roomEnv.dispose?.();
+    pmrem.dispose();
+  }
+
+  _render() {
+    if (this._contextLost) return;
+    this.renderer.render(this.scene, this.camera);
   }
 
   start() {
-    if (this.running) return;
+    if (this.running || this._contextLost) return;
     this.running = true;
     this.resize();
     const tick = () => {
-      if (!this.running) return;
+      if (!this.running || this._contextLost) return;
       this._rafId = requestAnimationFrame(tick);
       if (this.turntable && this.rootGroup.children.length > 0) {
         this.rootGroup.rotation.y += 0.008;
         this.ghostGroup.rotation.y = this.rootGroup.rotation.y;
       }
       this.controls.update();
-      this.renderer.render(this.scene, this.camera);
+      this._render();
     };
     tick();
   }
@@ -170,21 +261,31 @@ export class Studio3DViewer {
     }
     this.canvas.removeEventListener("pointerdown", this._onPointerDown);
     this.canvas.removeEventListener("pointerup", this._onPointerUp);
+    this.canvas.removeEventListener("webglcontextlost", this._onContextLost, false);
+    this.canvas.removeEventListener("webglcontextrestored", this._onContextRestored, false);
     this.clearModel();
+    const disposedMats = new Set();
+    const disposedTex = new Set();
+    for (const mat of this.presetMaterials.values()) {
+      disposeMaterial(mat, disposedMats, disposedTex);
+    }
+    this.presetMaterials.clear();
     this.gridHelper?.geometry?.dispose?.();
     if (this.gridHelper?.material) {
-      const mats = Array.isArray(this.gridHelper.material)
-        ? this.gridHelper.material
-        : [this.gridHelper.material];
-      mats.forEach((m) => m.dispose?.());
+      disposeMaterial(this.gridHelper.material, disposedMats, disposedTex);
     }
-    this.scene.environment?.dispose?.();
+    if (this._envRenderTarget) {
+      this._envRenderTarget.dispose?.();
+      this._envRenderTarget = null;
+    }
+    this.scene.environment = null;
     this.dracoLoader?.dispose?.();
     this.controls?.dispose?.();
     this.renderer?.dispose?.();
   }
 
   resize() {
+    if (this._contextLost) return;
     const rect = this.canvas.parentElement?.getBoundingClientRect();
     if (!rect || rect.width < 10 || rect.height < 10) return;
     this.camera.aspect = rect.width / rect.height;
@@ -195,15 +296,23 @@ export class Studio3DViewer {
   clearModel() {
     this._loadGen += 1;
     this.rootGroup.rotation.set(0, 0, 0);
+    const disposedGeoms = new Set();
+    // Preserve reusable presetMaterials across model loads; they are disposed in dispose()
+    const disposedMats = new Set(this.presetMaterials.values());
+    const disposedTex = new Set();
     while (this.rootGroup.children.length > 0) {
       const obj = this.rootGroup.children.pop();
-      obj.traverse?.((node) => {
-        node.geometry?.dispose?.();
-      });
+      disposeObjectTree(obj, disposedGeoms, disposedMats, disposedTex);
+    }
+    for (const mat of this.originalMaterials.values()) {
+      disposeMaterial(mat, disposedMats, disposedTex);
+    }
+    for (const mat of this.activeOriginalMaterials.values()) {
+      disposeMaterial(mat, disposedMats, disposedTex);
     }
     if (this.bboxHelper) {
       this.scene.remove(this.bboxHelper);
-      this.bboxHelper.geometry?.dispose?.();
+      disposeObjectTree(this.bboxHelper, disposedGeoms, disposedMats, disposedTex);
       this.bboxHelper = null;
     }
     this.loadedObject = null;
@@ -211,6 +320,8 @@ export class Studio3DViewer {
     this._soloIndex = null;
     this.explodePercent = 0;
     this.originalMaterials.clear();
+    this.activeOriginalMaterials.clear();
+    this.originalMaterialState.clear();
     this.clearMeasurements();
     this.setPrinterBed(null);
     this.clearGhostOverlay();
@@ -270,6 +381,10 @@ export class Studio3DViewer {
   }
 
   _attachLoadedObject(obj) {
+    // Align medical/CAD Z-up coordinates cleanly to Three.js Y-up studio floor
+    obj.rotation.x = -Math.PI / 2;
+    obj.updateMatrixWorld(true);
+
     const box = new THREE.Box3().setFromObject(obj);
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
@@ -286,9 +401,19 @@ export class Studio3DViewer {
     obj.traverse((node) => {
       if (node.isMesh) {
         if (node.material) {
-          const cloned = Array.isArray(node.material) ? node.material.map((m) => m.clone()) : node.material.clone();
-          this.originalMaterials.set(node.uuid, cloned);
-          node.material = Array.isArray(cloned) ? cloned.map((m) => m.clone()) : cloned.clone();
+          const origList = Array.isArray(node.material) ? node.material : [node.material];
+          this.originalMaterials.set(node.uuid, node.material);
+          const active = Array.isArray(node.material)
+            ? origList.map((m) => m.clone())
+            : origList[0].clone();
+          this.activeOriginalMaterials.set(node.uuid, active);
+          const states = origList.map((m) => ({
+            transparent: Boolean(m.transparent),
+            opacity: typeof m.opacity === "number" ? m.opacity : 1.0,
+            depthWrite: m.depthWrite !== undefined ? Boolean(m.depthWrite) : true,
+          }));
+          this.originalMaterialState.set(node.uuid, states);
+          node.material = active;
         }
         discoveredMeshes.push(node);
       }
@@ -672,17 +797,14 @@ export class Studio3DViewer {
 
   clearGhostOverlay() {
     this.ghostGroup.rotation.set(0, 0, 0);
+    const disposedGeoms = new Set();
+    const disposedMats = new Set();
+    const disposedTex = new Set();
     while (this.ghostGroup.children.length > 0) {
       const obj = this.ghostGroup.children.pop();
-      obj.traverse?.((node) => {
-        node.geometry?.dispose?.();
-        if (node.material) {
-          const mats = Array.isArray(node.material) ? node.material : [node.material];
-          mats.forEach((m) => m.dispose?.());
-        }
-      });
+      disposeObjectTree(obj, disposedGeoms, disposedMats, disposedTex);
     }
-    this.renderer.render(this.scene, this.camera);
+    this._render();
   }
 
   async loadGhostOverlay(model) {
@@ -693,6 +815,8 @@ export class Studio3DViewer {
 
     const gltf = await this.gltfLoader.loadAsync(`/api/models/${model.id}/preview.glb`);
     const ghostObj = gltf.scene;
+    ghostObj.rotation.x = -Math.PI / 2;
+    ghostObj.updateMatrixWorld(true);
 
     const box = new THREE.Box3().setFromObject(ghostObj);
     const size = box.getSize(new THREE.Vector3());
@@ -795,10 +919,15 @@ export class Studio3DViewer {
   }
 
   setSectionCut(axis, sliderVal) {
+    const prevAxis = this.clipAxis;
     this.clipAxis = axis;
     this.clipRatio = Number(sliderVal) / 50.0; // -1 .. +1
     this._updateClipPlane();
-    this.applyAppearance();
+    if ((prevAxis === "off") !== (axis === "off")) {
+      this.applyAppearance();
+    } else {
+      this._render();
+    }
   }
 
   _updateClipPlane() {
@@ -814,51 +943,83 @@ export class Studio3DViewer {
     }
   }
 
+  _getPresetMaterial(mode) {
+    const preset = MATERIAL_PRESETS[mode];
+    if (!preset) return null;
+    let mat = this.presetMaterials.get(mode);
+    if (!mat) {
+      mat = new THREE.MeshStandardMaterial({
+        color: preset.color,
+        metalness: preset.metalness,
+        roughness: preset.roughness,
+        side: THREE.DoubleSide,
+      });
+      this.presetMaterials.set(mode, mat);
+    }
+    return mat;
+  }
+
   applyAppearance() {
     const planes = this.clipAxis === "off" ? [] : [this.clipPlane];
-    const preset = MATERIAL_PRESETS[this.materialMode];
+    const presetMat = this._getPresetMaterial(this.materialMode);
+
+    if (presetMat) {
+      presetMat.wireframe = this.wireframe;
+      presetMat.transparent = this.xray;
+      presetMat.opacity = this.xray ? 0.36 : 1.0;
+      presetMat.depthWrite = !this.xray;
+      presetMat.clippingPlanes = planes;
+      presetMat.clipShadows = true;
+      presetMat.side = THREE.DoubleSide;
+      presetMat.needsUpdate = true;
+    }
 
     this.rootGroup.traverse((node) => {
       if (!node.isMesh) return;
-      let mat;
-      if (preset) {
-        mat = new THREE.MeshStandardMaterial({
-          color: preset.color,
-          metalness: preset.metalness,
-          roughness: preset.roughness,
-          side: THREE.DoubleSide,
-        });
-      } else {
-        const orig = this.originalMaterials.get(node.uuid);
-        mat = Array.isArray(orig) ? orig.map((m) => m.clone()) : orig ? orig.clone() : node.material;
+      if (presetMat) {
+        node.material = presetMat;
+        return;
       }
-
-      const list = Array.isArray(mat) ? mat : [mat];
-      for (const m of list) {
+      const active = this.activeOriginalMaterials.get(node.uuid) || node.material;
+      if (!active) return;
+      const list = Array.isArray(active) ? active : [active];
+      const origStates = this.originalMaterialState.get(node.uuid) || [];
+      for (let i = 0; i < list.length; i++) {
+        const m = list[i];
+        const st = origStates[i];
         m.wireframe = this.wireframe;
-        m.transparent = this.xray;
-        m.opacity = this.xray ? 0.36 : 1.0;
-        m.depthWrite = !this.xray;
+        if (this.xray) {
+          m.transparent = true;
+          m.opacity = 0.36;
+          m.depthWrite = false;
+        } else {
+          m.transparent = st ? st.transparent : false;
+          m.opacity = st ? st.opacity : 1.0;
+          m.depthWrite = st ? st.depthWrite : true;
+        }
         m.clippingPlanes = planes;
         m.clipShadows = true;
         m.side = THREE.DoubleSide;
         m.needsUpdate = true;
       }
-      node.material = mat;
+      node.material = active;
     });
 
     this.ghostGroup.traverse((node) => {
       if (node.isMesh && node.material) {
-        node.material.clippingPlanes = planes;
-        node.material.needsUpdate = true;
+        const mats = Array.isArray(node.material) ? node.material : [node.material];
+        for (const m of mats) {
+          m.clippingPlanes = planes;
+          m.needsUpdate = true;
+        }
       }
     });
 
-    this.renderer.render(this.scene, this.camera);
+    this._render();
   }
 
   captureThumbnailDataURL() {
-    this.renderer.render(this.scene, this.camera);
+    this._render();
     return this.canvas.toDataURL("image/png");
   }
 }

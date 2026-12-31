@@ -37,10 +37,10 @@ export const TRANSLATIONS = {
     nav_collections: "Collections",
     nav_new_col: "+ Nouvelle",
     nav_no_col: "Aucune collection",
-    nav_themes: "Thèmes automatiques",
+    nav_themes: "Thèmes cliniques",
     nav_rules: "Règles",
     nav_drives: "Disques indexés",
-    nav_formats: "Formats 3D",
+    nav_formats: "Modalités",
     search_placeholder: "Rechercher un modèle, projet, format, tag... (Ctrl+K)",
     filter_all_formats: "Tous les formats",
     filter_plate_any: "Tout plateau",
@@ -298,7 +298,7 @@ export const TRANSLATIONS = {
     compare_sync_cams: "🔗 Caméras liées",
     compare_ghost_btn: "👻 Superposer A/B",
     compare_diff_dims: "Δ Dimensions",
-    compare_diff_vol: "Δ Volume & PLA",
+    compare_diff_vol: "Δ Volume",
     compare_diff_faces: "Δ Polygones",
     compare_diff_storage: "Stockage & Date",
     cmd_palette_ph: "Tapez une commande, vue, plateau, action… (↑/↓/Entrée)",
@@ -459,6 +459,9 @@ export const TRANSLATIONS = {
     toast_dicom_build_ok: "Modèle imprimable généré : {name}",
     dicom_export_anon_btn: "🛡️ Exporter copie DICOM anonymisée",
     toast_dicom_anon_ok: "{n} fichier(s) DICOM exporté(s) sans nom patient → {dir}",
+    toast_dicom_anon_burned_in_warn: "⚠️ {n} fichier(s) exporté(s) → {dir}, mais des annotations incrustées (BurnedInAnnotation) peuvent encore contenir des PHI !",
+    dicom_dentavault_burned_in_warn: "⚠️ Transfert DentaVault ({id}) → {dir} : annotations incrustées détectées, vérifiez l'image (PHI potentiel) !",
+    dicom_orient_unverified_warn: "⚠️ Orientation anatomique non vérifiée — marqueurs R/L/A/P/S/I masqués.",
     scan_fast_catalog: "Mode Turbo — Catalogue instantané (miniatures 3D en arrière-plan)",
     scan_phase_1: "1. Exploration",
     scan_phase_2: "2. Indexation 3D",
@@ -476,7 +479,7 @@ export const TRANSLATIONS = {
     dicom_raycast_el: "Élévation",
     dicom_vol3d_title: "🌐 Volume 3D Interactif (PV3V)",
     dicom_vol3d_load_btn: "Charger brique 3D",
-    dicom_vol3d_loaded: "Brique PV3V {nx}×{ny}×{nz} · glisser pour pivoter",
+    dicom_vol3d_loaded: "Brique PV3V {nx}×{ny}×{nz} · glisser ou flèches pour pivoter",
     dicom_osteotomy_opt: "✂️ Coupe d'ostéotomie planaire 3D",
     dicom_osteotomy_axis_label: "Axe de coupe",
     dicom_osteotomy_side_label: "Côté conservé",
@@ -502,6 +505,15 @@ export const TRANSLATIONS = {
     dicom_sec_raycast: "Aperçu Volume 3D (Raycast / MIP & PV3V)",
     dicom_sec_roi: "Recadrage 3D (ROI) & Réduction Métal (MAR)",
     dicom_sec_print: "Reconstruction 3D & Modèles Imprimables",
+    dicom_quad_layout_btn: "⊞ Vue 2×2 MPR",
+    dicom_quad_layout_compact_btn: "⊟ Vue Compacte",
+    dicom_slider_axial_aria: "Coupe axiale",
+    dicom_slider_coronal_aria: "Coupe coronale",
+    dicom_slider_sagittal_aria: "Coupe sagittale",
+    dicom_vol3d_canvas_aria: "Volume 3D interactif — utilisez les flèches pour pivoter",
+    dicom_raycast_mode_aria: "Mode de rendu volumique",
+    metric_voxel: "Voxel",
+    metric_slices: "Coupes",
     v25_group_stacks_btn: "📚 Piles Projets",
     v25_stack_parts_badge: "{n} pièces",
     v25_dup_wasted_by_drive: "Récupérable par disque :",
@@ -537,7 +549,7 @@ export const TRANSLATIONS = {
     v25_backup_btn: "💾 Sauvegarde SQLite (.db.gz)",
     v25_backup_done: "Sauvegarde créée : {file} ({size})",
     v25_backup_count: "{n} snapshot(s) (.db.gz)",
-    v25_update_check_btn: "🔄 Vérifier mises à jour (v1.0.2)",
+    v25_update_check_btn: "🔄 Vérifier mises à jour (v1.0.3)",
     v25_update_up_to_date: "✓ À jour (v{ver})",
     v25_update_available: "⬆ Mise à jour v{ver} disponible",
     v25_update_offline: "Hors ligne (v{ver})",
@@ -565,10 +577,10 @@ export const TRANSLATIONS = {
     nav_collections: "Collections",
     nav_new_col: "+ New",
     nav_no_col: "No collections yet",
-    nav_themes: "Auto Themes",
+    nav_themes: "Clinical Themes",
     nav_rules: "Rules",
     nav_drives: "Indexed Drives",
-    nav_formats: "3D Formats",
+    nav_formats: "Modalities",
     search_placeholder: "Search models, projects, formats, tags... (Ctrl+K)",
     filter_all_formats: "All formats",
     filter_plate_any: "Any build plate",
@@ -826,7 +838,7 @@ export const TRANSLATIONS = {
     compare_sync_cams: "🔗 Sync Cameras",
     compare_ghost_btn: "👻 Ghost Overlay A/B",
     compare_diff_dims: "Δ Dimensions",
-    compare_diff_vol: "Δ Volume & PLA",
+    compare_diff_vol: "Δ Volume",
     compare_diff_faces: "Δ Polygons",
     compare_diff_storage: "Storage & Modified",
     cmd_palette_ph: "Type a command, view, printer plate, action… (↑/↓/Enter)",
@@ -987,6 +999,9 @@ export const TRANSLATIONS = {
     toast_dicom_build_ok: "Printable 3D model generated: {name}",
     dicom_export_anon_btn: "🛡️ Export Anonymized DICOM Copy",
     toast_dicom_anon_ok: "{n} anonymized DICOM file(s) exported without patient names → {dir}",
+    toast_dicom_anon_burned_in_warn: "⚠️ Exported {n} file(s) → {dir}, but burned-in pixel annotations (BurnedInAnnotation) may still contain PHI!",
+    dicom_dentavault_burned_in_warn: "⚠️ DentaVault handoff ({id}) → {dir}: burned-in pixel annotations detected — inspect image for potential PHI!",
+    dicom_orient_unverified_warn: "⚠️ Anatomical orientation unverified — R/L/A/P/S/I markers hidden.",
     scan_fast_catalog: "Turbo Mode — Instant Catalog (background 3D thumbnails)",
     scan_phase_1: "1. Discovery",
     scan_phase_2: "2. 3D Indexing",
@@ -1004,7 +1019,7 @@ export const TRANSLATIONS = {
     dicom_raycast_el: "Elevation",
     dicom_vol3d_title: "🌐 Interactive 3D Volume (PV3V)",
     dicom_vol3d_load_btn: "Load 3D Brick",
-    dicom_vol3d_loaded: "PV3V Brick {nx}×{ny}×{nz} · drag to orbit",
+    dicom_vol3d_loaded: "PV3V Brick {nx}×{ny}×{nz} · drag or arrow keys to orbit",
     dicom_osteotomy_opt: "✂️ 3D Planar Osteotomy Cut",
     dicom_osteotomy_axis_label: "Cut axis",
     dicom_osteotomy_side_label: "Keep side",
@@ -1055,7 +1070,7 @@ export const TRANSLATIONS = {
     v25_backup_btn: "💾 SQLite Backup Snapshot (.db.gz)",
     v25_backup_done: "Backup created: {file} ({size})",
     v25_backup_count: "{n} snapshot(s) (.db.gz)",
-    v25_update_check_btn: "🔄 Check GitHub Updates (v1.0.2)",
+    v25_update_check_btn: "🔄 Check GitHub Updates (v1.0.3)",
     v25_update_up_to_date: "✓ Up to date (v{ver})",
     v25_update_available: "⬆ Update v{ver} available",
     v25_update_offline: "Offline (v{ver})",
@@ -1080,6 +1095,15 @@ export const TRANSLATIONS = {
     dicom_sec_raycast: "3D Volume Preview (Raycast / MIP & PV3V)",
     dicom_sec_roi: "3D Crop (ROI) & Metal Reduction (MAR)",
     dicom_sec_print: "3D Reconstruction & Printable Models",
+    dicom_quad_layout_btn: "⊞ 2×2 MPR Layout",
+    dicom_quad_layout_compact_btn: "⊟ Compact View",
+    dicom_slider_axial_aria: "Axial slice",
+    dicom_slider_coronal_aria: "Coronal slice",
+    dicom_slider_sagittal_aria: "Sagittal slice",
+    dicom_vol3d_canvas_aria: "Interactive 3D volume — use arrow keys to orbit",
+    dicom_raycast_mode_aria: "Volume rendering mode",
+    metric_voxel: "Voxel",
+    metric_slices: "Slices",
   },
 };
 
@@ -1122,6 +1146,16 @@ export function translateTag(tagName, lang = currentLang) {
     return TAG_TRANSLATIONS_EN[tagName] || tagName;
   }
   return tagName;
+}
+
+export function localizeMedicalText(text, lang = currentLang) {
+  const s = String(text ?? "");
+  if (lang === "en") {
+    return s
+      .replace(/\b(\d+)\s+coupes\b/gi, "$1 slices")
+      .replace(/\b1\s+coupe\b/gi, "1 slice");
+  }
+  return s;
 }
 
 export function formatBytesLocale(bytes, lang = currentLang) {

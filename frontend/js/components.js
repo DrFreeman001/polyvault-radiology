@@ -1,6 +1,12 @@
 /** Visual UI rendering helpers for PolyVault 3D (EN/FR i18n-aware) */
 
-import { formatBytesLocale, getLang, t, translateProject, translateTheme } from "./i18n.js";
+import { formatBytesLocale, getLang, localizeMedicalText, t, translateProject, translateTheme } from "./i18n.js";
+
+const MEDICAL_EXTS = new Set([".dcm", ".dicom", ".pano", ".rvg", ".nii", ".nii.gz", ".nrrd"]);
+
+function isMedicalModel(m) {
+  return Boolean(m && MEDICAL_EXTS.has((m.ext || "").toLowerCase()));
+}
 
 export function escapeHtml(str) {
   return String(str ?? "")
@@ -49,8 +55,10 @@ export function renderModelCard(m, selectedSet, thumbBust) {
       ? `${formatNumber(m.face_count)} tris`
       : formatBytes(m.size_bytes);
 
+  const dispFilename = localizeMedicalText(m.filename);
   const dispProject = translateProject(m.project_name);
   const dispTheme = translateTheme(m.theme);
+  const isMedical = isMedicalModel(m);
   const { isZip, isOffline } = getModelFlags(m);
 
   const flagBadges = [
@@ -65,22 +73,22 @@ export function renderModelCard(m, selectedSet, thumbBust) {
     .join("");
 
   return `
-    <article class="model-card ${isSel ? "selected" : ""}" data-model-id="${m.id}" draggable="true">
-      <div class="card-thumb-wrap" data-can-mv="${isOffline ? "0" : "1"}">
-        <img class="card-thumb" src="${thumbUrl}" alt="${escapeHtml(m.filename)}" loading="lazy" draggable="false" />
+    <article class="model-card ${isSel ? "selected" : ""} ${isMedical ? "is-medical-card" : ""}" data-model-id="${m.id}" draggable="true">
+      <div class="card-thumb-wrap ${isMedical ? "is-medical-thumb" : ""}" data-can-mv="${isOffline || isMedical ? "0" : "1"}">
+        <img class="card-thumb" src="${thumbUrl}" alt="${escapeHtml(dispFilename)}" loading="lazy" draggable="false" />
         <div class="card-hover-mv" data-mv-id="${m.id}"></div>
         <div class="card-top-overlay">
           <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
-            <input type="checkbox" class="card-select-chk" data-select-id="${m.id}" ${isSel ? "checked" : ""} aria-label="${escapeHtml(m.filename)}" />
+            <input type="checkbox" class="card-select-chk" data-select-id="${m.id}" ${isSel ? "checked" : ""} aria-label="${escapeHtml(dispFilename)}" />
             <span class="format-badge" style="background:${escapeHtml(m.badge_color)}">${escapeHtml(m.format_label)}</span>
             ${flagBadges}
           </div>
-          <button class="card-fav-btn ${favClass}" data-fav-id="${m.id}" title="${escapeHtml(t("nav_favorites"))}" aria-label="${escapeHtml(m.filename)}">${favChar}</button>
+          <button class="card-fav-btn ${favClass}" data-fav-id="${m.id}" title="${escapeHtml(t("nav_favorites"))}" aria-label="${escapeHtml(dispFilename)}">${favChar}</button>
         </div>
         <div class="card-mv-indicator" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
       </div>
       <div class="card-body">
-        <div class="card-title" title="${escapeHtml(m.filename)}">${escapeHtml(m.filename)}</div>
+        <div class="card-title" title="${escapeHtml(dispFilename)}">${escapeHtml(dispFilename)}</div>
         <div class="card-meta-row">
           <span>${escapeHtml(dispProject)}</span>
           <span>${escapeHtml(faces)}</span>
@@ -100,6 +108,8 @@ export function renderModelCard(m, selectedSet, thumbBust) {
 export function renderModelListRow(m, selectedSet, thumbBust) {
   const isSel = selectedSet.has(m.id);
   const thumbUrl = `/api/models/${m.id}/thumbnail?v=${thumbBust.get(m.id) || 1}`;
+  const dispFilename = localizeMedicalText(m.filename);
+  const isMedical = isMedicalModel(m);
   const { isZip, isOffline } = getModelFlags(m);
   const flagsHtml = [
     isZip ? `<span class="card-flag-badge badge-zip">ZIP</span>` : "",
@@ -110,10 +120,10 @@ export function renderModelListRow(m, selectedSet, thumbBust) {
 
   return `
     <div class="list-row ${isSel ? "selected" : ""}" data-model-id="${m.id}" draggable="true">
-      <input type="checkbox" class="card-select-chk" data-select-id="${m.id}" ${isSel ? "checked" : ""} aria-label="${escapeHtml(m.filename)}" />
-      <img class="list-thumb" src="${thumbUrl}" alt="${escapeHtml(m.filename)}" loading="lazy" draggable="false" />
+      <input type="checkbox" class="card-select-chk" data-select-id="${m.id}" ${isSel ? "checked" : ""} aria-label="${escapeHtml(dispFilename)}" />
+      <img class="list-thumb ${isMedical ? "is-medical-thumb" : ""}" src="${thumbUrl}" alt="${escapeHtml(dispFilename)}" loading="lazy" draggable="false" />
       <div style="min-width:0;">
-        <div class="card-title">${escapeHtml(m.filename)} ${flagsHtml}</div>
+        <div class="card-title">${escapeHtml(dispFilename)} ${flagsHtml}</div>
         <div class="mono-path" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(translateProject(m.project_name))}</div>
       </div>
       <span class="format-badge" style="background:${escapeHtml(m.badge_color)};justify-self:start;">${escapeHtml(m.format_label)}</span>

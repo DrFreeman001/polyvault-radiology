@@ -10,6 +10,7 @@ import re
 import struct
 import sys
 import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -83,7 +84,50 @@ def compute_dynamic_window_presets(
 
 _VOLUME_CACHE_LOCK = threading.Lock()
 _VOLUME_LRU_CACHE: OrderedDict[tuple[Any, ...], tuple[DicomSeriesInfo, np.ndarray]] = OrderedDict()
-_VOLUME_CACHE_MAX = 2
+_VOLUME_CACHE_MAX_BYTES: int = max(
+    64 * 1024 * 1024,
+    int(os.environ.get("POLYVAULT_VOLUME_CACHE_MAX_MB", "1024") or "1024") * 1024 * 1024,
+)
+_VOLUME_CACHE_BYTES: int = 0
+_FINGERPRINT_TTL_SEC: float = 3.0
+_DIR_SERIES_TTL_CACHE: dict[tuple[str, bool], tuple[float, list[DicomSeriesInfo]]] = {}
+_SERIES_LOAD_LOCKS_GUARD = threading.Lock()
+_SERIES_LOAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_series_load_lock(lock_key: str) -> threading.Lock:
+    with _SERIES_LOAD_LOCKS_GUARD:
+        lk = _SERIES_LOAD_LOCKS.get(lock_key)
+        if lk is None:
+            lk = threading.Lock()
+            _SERIES_LOAD_LOCKS[lock_key] = lk
+        return lk
+
+
+def clear_volume_cache() -> None:
+    """Clear the in-memory volume LRU cache and folder header TTL cache."""
+    global _VOLUME_CACHE_BYTES
+    with _VOLUME_CACHE_LOCK:
+        _VOLUME_LRU_CACHE.clear()
+        _DIR_SERIES_TTL_CACHE.clear()
+        _VOLUME_CACHE_BYTES = 0
+
+
+def _cache_put_locked(
+    cache_key: tuple[Any, ...],
+    entry: tuple[DicomSeriesInfo, np.ndarray],
+) -> None:
+    """Insert entry into _VOLUME_LRU_CACHE and evict oldest entries to enforce _VOLUME_CACHE_MAX_BYTES."""
+    global _VOLUME_CACHE_BYTES
+    if cache_key in _VOLUME_LRU_CACHE:
+        _, old_vol = _VOLUME_LRU_CACHE.pop(cache_key)
+        _VOLUME_CACHE_BYTES = max(0, _VOLUME_CACHE_BYTES - int(old_vol.nbytes))
+    _VOLUME_LRU_CACHE[cache_key] = entry
+    _VOLUME_LRU_CACHE.move_to_end(cache_key)
+    _VOLUME_CACHE_BYTES += int(entry[1].nbytes)
+    while len(_VOLUME_LRU_CACHE) > 1 and _VOLUME_CACHE_BYTES > _VOLUME_CACHE_MAX_BYTES:
+        _, (_, old_v) = _VOLUME_LRU_CACHE.popitem(last=False)
+        _VOLUME_CACHE_BYTES = max(0, _VOLUME_CACHE_BYTES - int(old_v.nbytes))
 
 
 @dataclass
@@ -98,6 +142,9 @@ class DicomSeriesInfo:
     spacing_mm: tuple[float, float, float] = (1.0, 1.0, 1.0)  # (dz, dy, dx)
     shape_zyx: tuple[int, int, int] = (0, 0, 0)
     photometric: str = "MONOCHROME2"
+    spacing_calibrated: bool = True
+    orientation_verified: bool = False
+    orientation_warning: str = ""
 
 
 def _safe_float(val: Any, default: float) -> float:
@@ -237,16 +284,112 @@ def _scrub_phi_desc(text: str, raw_name: str, raw_id: str) -> str:
     out = str(text or "")
     if not out:
         return out
+    tokens_long: list[str] = []
+    tokens_short: list[str] = []
+    seen: set[str] = set()
     for raw in (raw_name, raw_id):
         for tok in re.split(r"[\s^_,;/\\\-]+", str(raw or "").strip()):
+            low = tok.lower()
+            if len(tok) < 2 or low in seen:
+                continue
+            seen.add(low)
             if len(tok) >= 3:
-                out = re.sub(re.escape(tok), "", out, flags=re.IGNORECASE)
+                tokens_long.append(tok)
+            else:
+                tokens_short.append(tok)
+    tokens_long.sort(key=len, reverse=True)
+    for tok in tokens_long:
+        out = re.sub(re.escape(tok), "", out, flags=re.IGNORECASE)
+    for tok in tokens_short:
+        out = re.sub(rf"(?<![A-Za-z0-9]){re.escape(tok)}(?![A-Za-z0-9])", "", out, flags=re.IGNORECASE)
     return re.sub(r"\s{2,}", " ", out).strip(" -_/")
+
+
+def _get_engine_anon_salt() -> str:
+    from backend.dicom_anonymizer import get_install_anon_salt
+
+    return get_install_anon_salt()
+
+
+def _validate_dicom_orientation(ref_ds: pydicom.Dataset) -> tuple[bool, str]:
+    """Validate ImageOrientationPatient against canonical axial LPS ([1,0,0], [0,1,0])."""
+    iop = getattr(ref_ds, "ImageOrientationPatient", None)
+    if iop is None or len(iop) < 6:
+        return False, "Missing ImageOrientationPatient; anatomical orientation unverified"
+    vals = [_safe_float(iop[i], float("nan")) for i in range(6)]
+    if not all(math.isfinite(v) for v in vals):
+        return False, "Invalid ImageOrientationPatient; anatomical orientation unverified"
+    row = np.array(vals[0:3], dtype=np.float64)
+    col = np.array(vals[3:6], dtype=np.float64)
+    r_norm = float(np.linalg.norm(row))
+    c_norm = float(np.linalg.norm(col))
+    if abs(r_norm - 1.0) > 0.05 or abs(c_norm - 1.0) > 0.05 or abs(float(np.dot(row, col))) > 0.05:
+        return False, "Non-orthonormal ImageOrientationPatient; anatomical orientation unverified"
+    row /= r_norm
+    col /= c_norm
+    if row[0] >= 0.95 and col[1] >= 0.95:
+        return True, ""
+    return False, "Non-canonical or oblique ImageOrientationPatient; orientation markers unverified"
 
 
 def _fallback_series_uid(fp: Path) -> str:
     digest = hashlib.sha256(str(fp.resolve()).encode("utf-8", "replace")).hexdigest()[:16]
     return f"NOUID-{digest}"
+
+
+def _slice_sort_position(ds: pydicom.Dataset) -> float:
+    """Project ImagePositionPatient onto true slice normal cross(row_cos, col_cos); fallback to IPP[2]."""
+    ipp = getattr(ds, "ImagePositionPatient", None)
+    if ipp is None or len(ipp) < 3:
+        return 0.0
+    p0 = _safe_float(ipp[0], float("nan"))
+    p1 = _safe_float(ipp[1], float("nan"))
+    p2 = _safe_float(ipp[2], float("nan"))
+    if not (math.isfinite(p0) and math.isfinite(p1) and math.isfinite(p2)):
+        return _safe_float(ipp[2], 0.0)
+    iop = getattr(ds, "ImageOrientationPatient", None)
+    if iop is not None and len(iop) >= 6:
+        vals = [_safe_float(iop[i], float("nan")) for i in range(6)]
+        if all(math.isfinite(v) for v in vals):
+            row = np.array(vals[0:3], dtype=np.float64)
+            col = np.array(vals[3:6], dtype=np.float64)
+            normal = np.cross(row, col)
+            n_norm = float(np.linalg.norm(normal))
+            if n_norm > 1e-6:
+                normal /= n_norm
+                return float(np.dot(np.array([p0, p1, p2], dtype=np.float64), normal))
+    return p2
+
+
+def _extract_pixel_spacing_yx(ref_ds: pydicom.Dataset, modality: str) -> tuple[float, float, bool]:
+    """Return (dy, dx, calibrated). calibrated is False when PixelSpacing/ImagerPixelSpacing is missing or invalid."""
+    fallback = 0.2 if modality in ("PX", "IO") else 1.0
+    ps = getattr(ref_ds, "PixelSpacing", None) or getattr(ref_ds, "ImagerPixelSpacing", None)
+    if ps is not None and len(ps) >= 2:
+        dy = _safe_float(ps[0], float("nan"))
+        dx = _safe_float(ps[1], float("nan"))
+        if math.isfinite(dy) and math.isfinite(dx) and dy > 1e-5 and dx > 1e-5:
+            return dy, dx, True
+    return fallback, fallback, False
+
+
+def _compute_median_slice_spacing(positions: list[float], ref_ds: pydicom.Dataset) -> tuple[float, bool]:
+    """Compute median physical slice spacing across ALL sorted slice positions, with header fallback."""
+    if len(positions) >= 2:
+        diffs = [
+            abs(positions[i + 1] - positions[i])
+            for i in range(len(positions) - 1)
+            if abs(positions[i + 1] - positions[i]) > 1e-4
+        ]
+        if diffs:
+            return float(np.median(diffs)), True
+    for attr in ("SpacingBetweenSlices", "SliceThickness"):
+        raw = getattr(ref_ds, attr, None)
+        if raw is not None:
+            val = _safe_float(raw, float("nan"))
+            if math.isfinite(val) and val > 1e-4:
+                return val, True
+    return 1.0, False
 
 
 def _build_series_from_files(file_paths: list[Path], anonymize: bool = True) -> list[DicomSeriesInfo]:
@@ -262,10 +405,9 @@ def _build_series_from_files(file_paths: list[Path], anonymize: bool = True) -> 
         # Single-frame 2D radiographs (.pano / .rvg) stay distinct per file
         if fp.suffix.lower() in (".pano", ".rvg"):
             suid = str(getattr(ds, "SOPInstanceUID", "") or suid)
-        ipp = getattr(ds, "ImagePositionPatient", None)
-        z_pos = _safe_float(ipp[2], 0.0) if (ipp is not None and len(ipp) >= 3) else 0.0
+        slice_pos = _slice_sort_position(ds)
         inst_num = int(_safe_float(getattr(ds, "InstanceNumber", 0), 0.0))
-        grouped.setdefault(suid, []).append((z_pos, inst_num, fp, ds))
+        grouped.setdefault(suid, []).append((slice_pos, inst_num, fp, ds))
 
     series_list: list[DicomSeriesInfo] = []
     for suid, entries in grouped.items():
@@ -279,18 +421,16 @@ def _build_series_from_files(file_paths: list[Path], anonymize: bool = True) -> 
         desc = _scrub_phi_desc(raw_desc, raw_name, raw_pid) or f"{modality} Series"
 
         if anonymize:
-            key = f"polyvault-anon|{raw_pid}|{raw_name}|{study_uid}".encode("utf-8", errors="ignore")
+            salt = _get_engine_anon_salt()
+            key = f"{salt}|{raw_pid}|{raw_name}|{study_uid}".encode("utf-8", errors="ignore")
             patient_label = f"ANON-{hashlib.blake2b(key, digest_size=4).hexdigest().upper()}"
         else:
             patient_label = raw_name or "Unknown"
 
-        ps = getattr(ref_ds, "PixelSpacing", None) or getattr(ref_ds, "ImagerPixelSpacing", None)
-        dy = _safe_float(ps[0], 0.2 if modality in ("PX", "IO") else 1.0) if (ps is not None and len(ps) >= 2) else (0.2 if modality in ("PX", "IO") else 1.0)
-        dx = _safe_float(ps[1], 0.2 if modality in ("PX", "IO") else 1.0) if (ps is not None and len(ps) >= 2) else (0.2 if modality in ("PX", "IO") else 1.0)
-        if len(entries) >= 2 and abs(entries[1][0] - entries[0][0]) > 1e-4:
-            dz = abs(entries[1][0] - entries[0][0])
-        else:
-            dz = _safe_float(getattr(ref_ds, "SliceThickness", 1.0), 1.0)
+        dy, dx, xy_cal = _extract_pixel_spacing_yx(ref_ds, modality)
+        dz, z_cal = _compute_median_slice_spacing([e[0] for e in entries], ref_ds)
+        spacing_calibrated = bool(xy_cal and (z_cal if len(entries) > 1 else True))
+        orientation_verified, orientation_warning = _validate_dicom_orientation(ref_ds)
 
         rows = int(_safe_float(getattr(ref_ds, "Rows", 0), 0))
         cols = int(_safe_float(getattr(ref_ds, "Columns", 0), 0))
@@ -307,6 +447,9 @@ def _build_series_from_files(file_paths: list[Path], anonymize: bool = True) -> 
                 spacing_mm=(round(dz, 4), round(dy, 4), round(dx, 4)),
                 shape_zyx=(len(entries), rows, cols),
                 photometric=photometric,
+                spacing_calibrated=spacing_calibrated,
+                orientation_verified=orientation_verified,
+                orientation_warning=orientation_warning,
             )
         )
     return series_list
@@ -342,8 +485,7 @@ def group_dicom_dir_fast(dcm_files: list[Path], anonymize: bool = True) -> list[
         mod = str(getattr(ds, "Modality", "CT") or "CT").upper()
         rows = int(_safe_float(getattr(ds, "Rows", 0), 0))
         cols = int(_safe_float(getattr(ds, "Columns", 0), 0))
-        ipp = getattr(ds, "ImagePositionPatient", None)
-        z_pos = _safe_float(ipp[2], 0.0) if (ipp is not None and len(ipp) >= 3) else 0.0
+        z_pos = _slice_sort_position(ds)
         inst_num = int(_safe_float(getattr(ds, "InstanceNumber", 0), 0.0))
         probes.append((idx, fp, ds, suid, mod, rows, cols, z_pos, inst_num))
 
@@ -368,20 +510,29 @@ def group_dicom_dir_fast(dcm_files: list[Path], anonymize: bool = True) -> list[
     desc = _scrub_phi_desc(raw_desc, raw_name, raw_pid) or f"{modality} Series"
 
     if anonymize:
-        key = f"polyvault-anon|{raw_pid}|{raw_name}|{study_uid}".encode("utf-8", errors="ignore")
+        salt = _get_engine_anon_salt()
+        key = f"{salt}|{raw_pid}|{raw_name}|{study_uid}".encode("utf-8", errors="ignore")
         patient_label = f"ANON-{hashlib.blake2b(key, digest_size=4).hexdigest().upper()}"
     else:
         patient_label = raw_name or "Unknown"
 
-    ps = getattr(ref_ds, "PixelSpacing", None) or getattr(ref_ds, "ImagerPixelSpacing", None)
-    dy = _safe_float(ps[0], 1.0) if (ps is not None and len(ps) >= 2) else 1.0
-    dx = _safe_float(ps[1], 1.0) if (ps is not None and len(ps) >= 2) else 1.0
+    dy, dx, xy_cal = _extract_pixel_spacing_yx(ref_ds, modality)
+    z_mid = probes[2][7]
+    mid_idx = probes[2][0]
+    last_idx = probes[-1][0]
+    probe_dz_samples: list[float] = []
     if abs(z1 - z0) > 1e-4:
-        dz = abs(z1 - z0)
-    elif abs(z_last - z0) > 1e-4 and len(ordered_paths) > 1:
-        dz = abs(z_last - z0) / (len(ordered_paths) - 1)
+        probe_dz_samples.append(abs(z1 - z0))
+    if mid_idx > 0 and abs(z_mid - z0) > 1e-4:
+        probe_dz_samples.append(abs(z_mid - z0) / float(mid_idx))
+    if last_idx > mid_idx and abs(z_last - z_mid) > 1e-4:
+        probe_dz_samples.append(abs(z_last - z_mid) / float(last_idx - mid_idx))
+    if probe_dz_samples:
+        dz = float(np.median(probe_dz_samples))
+        z_cal = True
     else:
-        dz = _safe_float(getattr(ref_ds, "SliceThickness", 1.0), 1.0)
+        dz, z_cal = _compute_median_slice_spacing([], ref_ds)
+    orientation_verified, orientation_warning = _validate_dicom_orientation(ref_ds)
 
     photometric = str(getattr(ref_ds, "PhotometricInterpretation", "MONOCHROME2") or "MONOCHROME2").strip().upper()
     return [
@@ -396,6 +547,9 @@ def group_dicom_dir_fast(dcm_files: list[Path], anonymize: bool = True) -> list[
             spacing_mm=(round(dz, 4), round(dy, 4), round(dx, 4)),
             shape_zyx=(len(ordered_paths), ref_sig[1], ref_sig[2]),
             photometric=photometric,
+            spacing_calibrated=bool(xy_cal and z_cal),
+            orientation_verified=orientation_verified,
+            orientation_warning=orientation_warning,
         )
     ]
 
@@ -420,10 +574,9 @@ def load_hu_volume(series: DicomSeriesInfo) -> np.ndarray:
         arr = ds.pixel_array.astype(np.float32)
         slope = _safe_float(getattr(ds, "RescaleSlope", 1.0), 1.0)
         intercept = _safe_float(getattr(ds, "RescaleIntercept", 0.0), 0.0)
-        ipp = getattr(ds, "ImagePositionPatient", None)
-        z_pos = _safe_float(ipp[2], 0.0) if (ipp is not None and len(ipp) >= 3) else 0.0
+        slice_pos = _slice_sort_position(ds)
         inst_num = int(_safe_float(getattr(ds, "InstanceNumber", 0), 0.0))
-        loaded.append((z_pos, inst_num, sp.name, arr * slope + intercept))
+        loaded.append((slice_pos, inst_num, sp.name, arr * slope + intercept))
     if not loaded:
         raise ValueError("DICOM series contains no readable pixel slices")
     loaded.sort(key=lambda item: (item[0], item[1], item[2]))
@@ -537,6 +690,9 @@ def load_series_for_bulk_scan(
             slice_paths=[fp],
             spacing_mm=spacing_mm,
             shape_zyx=(nz_full, ny_full, nx_full),
+            spacing_calibrated=bool(meta.get("spacing_calibrated", False)),
+            orientation_verified=bool(meta.get("orientation_verified", False)),
+            orientation_warning=str(meta.get("orientation_warning", "") or ""),
         )
         if nz_full > cap:
             idxs = np.unique(np.linspace(0, nz_full - 1, cap, dtype=np.int64))
@@ -600,7 +756,7 @@ def get_cached_series_from_file(
     *,
     anonymize: bool = True,
 ) -> tuple[DicomSeriesInfo, np.ndarray]:
-    """Resolve the full DICOM series (or NIfTI/NRRD 3D volume) and return (DicomSeriesInfo, volume) via 2-entry LRU cache."""
+    """Resolve the full DICOM series (or NIfTI/NRRD 3D volume) via byte-budgeted LRU cache + single-flight lock + 3s TTL."""
     fp = Path(slice_file).resolve()
     if not fp.is_file():
         raise FileNotFoundError("Radiology file not found")
@@ -613,74 +769,102 @@ def get_cached_series_from_file(
             if cached is not None:
                 _VOLUME_LRU_CACHE.move_to_end(cache_key)
                 return cached
-        vol, spacing_mm, meta = load_nifti_or_nrrd(fp)
-        nz, ny, nx = (int(vol.shape[0]), int(vol.shape[1]), int(vol.shape[2]))
-        anon_id = str(meta["anon_id"])
-        modality = str(meta.get("modality", "NIFTI"))
-        matched = DicomSeriesInfo(
-            series_uid=anon_id,
-            study_uid=anon_id,
-            modality=modality,
-            series_description=f"{modality} 3D Volume ({nx}x{ny}x{nz})",
-            patient_label=anon_id,
-            anonymized=True,
-            slice_paths=[fp],
-            spacing_mm=spacing_mm,
-            shape_zyx=(nz, ny, nx),
+        sf_lock = _get_series_load_lock(f"nifti|{fp}|{int(anonymize)}")
+        with sf_lock:
+            st2 = fp.stat()
+            cache_key = (str(fp.parent), fp.name, int(st2.st_size), int(st2.st_mtime_ns), bool(anonymize))
+            with _VOLUME_CACHE_LOCK:
+                cached = _VOLUME_LRU_CACHE.get(cache_key)
+                if cached is not None:
+                    _VOLUME_LRU_CACHE.move_to_end(cache_key)
+                    return cached
+            vol, spacing_mm, meta = load_nifti_or_nrrd(fp)
+            nz, ny, nx = (int(vol.shape[0]), int(vol.shape[1]), int(vol.shape[2]))
+            anon_id = str(meta["anon_id"])
+            modality = str(meta.get("modality", "NIFTI"))
+            matched = DicomSeriesInfo(
+                series_uid=anon_id,
+                study_uid=anon_id,
+                modality=modality,
+                series_description=f"{modality} 3D Volume ({nx}x{ny}x{nz})",
+                patient_label=anon_id,
+                anonymized=True,
+                slice_paths=[fp],
+                spacing_mm=spacing_mm,
+                shape_zyx=(nz, ny, nx),
+                spacing_calibrated=bool(meta.get("spacing_calibrated", False)),
+                orientation_verified=bool(meta.get("orientation_verified", False)),
+                orientation_warning=str(meta.get("orientation_warning", "") or ""),
+            )
+            with _VOLUME_CACHE_LOCK:
+                _cache_put_locked(cache_key, (matched, vol))
+            return matched, vol
+
+    sf_lock = _get_series_load_lock(f"dicom|{fp.parent}|{int(anonymize)}")
+    with sf_lock:
+        matched: DicomSeriesInfo | None = None
+        is_single_2d = fp.suffix.lower() in (".pano", ".rvg")
+        dir_ttl_key = (str(fp.parent), bool(anonymize))
+        if not is_single_2d:
+            now = time.monotonic()
+            with _VOLUME_CACHE_LOCK:
+                ttl_entry = _DIR_SERIES_TTL_CACHE.get(dir_ttl_key)
+                if ttl_entry is not None and (now - ttl_entry[0]) < _FINGERPRINT_TTL_SEC:
+                    matched = next(
+                        (s for s in ttl_entry[1] if any(p.resolve() == fp for p in s.slice_paths)),
+                        None,
+                    )
+
+        if matched is None:
+            ds = pydicom.dcmread(str(fp), stop_before_pixels=True, force=True)
+            if is_single_2d:
+                target_uid = str(
+                    getattr(ds, "SOPInstanceUID", "")
+                    or getattr(ds, "SeriesInstanceUID", "")
+                    or _fallback_series_uid(fp)
+                )
+                series_list = _build_series_from_files([fp], anonymize=anonymize)
+            else:
+                target_uid = str(getattr(ds, "SeriesInstanceUID", "") or _fallback_series_uid(fp))
+                series_list = group_dicom_dir_shallow(fp.parent, anonymize=anonymize)
+                with _VOLUME_CACHE_LOCK:
+                    _DIR_SERIES_TTL_CACHE[dir_ttl_key] = (time.monotonic(), series_list)
+            matched = next(
+                (
+                    s for s in series_list
+                    if s.series_uid == target_uid and any(p.resolve() == fp for p in s.slice_paths)
+                ),
+                None,
+            )
+            if matched is None:
+                raise ValueError("DICOM series lookup failed")
+
+        member_sig: list[tuple[str, int, int]] = []
+        for sp in matched.slice_paths:
+            sp_res = sp.resolve()
+            st_m = sp_res.stat()
+            member_sig.append((str(sp_res), int(st_m.st_mtime_ns), int(st_m.st_size)))
+        member_hash = hashlib.blake2b(
+            repr(member_sig).encode("utf-8", errors="ignore"),
+            digest_size=16,
+        ).hexdigest()
+        cache_key = (
+            str(fp.parent),
+            matched.series_uid,
+            len(matched.slice_paths),
+            member_hash,
+            bool(anonymize),
         )
         with _VOLUME_CACHE_LOCK:
-            _VOLUME_LRU_CACHE[cache_key] = (matched, vol)
-            _VOLUME_LRU_CACHE.move_to_end(cache_key)
-            while len(_VOLUME_LRU_CACHE) > _VOLUME_CACHE_MAX:
-                _VOLUME_LRU_CACHE.popitem(last=False)
+            cached = _VOLUME_LRU_CACHE.get(cache_key)
+            if cached is not None:
+                _VOLUME_LRU_CACHE.move_to_end(cache_key)
+                return cached
+
+        vol = load_hu_volume(matched)
+        with _VOLUME_CACHE_LOCK:
+            _cache_put_locked(cache_key, (matched, vol))
         return matched, vol
-
-    ds = pydicom.dcmread(str(fp), stop_before_pixels=True, force=True)
-    if fp.suffix.lower() in (".pano", ".rvg"):
-        target_uid = str(getattr(ds, "SOPInstanceUID", "") or getattr(ds, "SeriesInstanceUID", "") or _fallback_series_uid(fp))
-        series_list = _build_series_from_files([fp], anonymize=anonymize)
-    else:
-        target_uid = str(getattr(ds, "SeriesInstanceUID", "") or _fallback_series_uid(fp))
-        series_list = group_dicom_dir_shallow(fp.parent, anonymize=anonymize)
-    matched = next(
-        (
-            s for s in series_list
-            if s.series_uid == target_uid and any(p.resolve() == fp for p in s.slice_paths)
-        ),
-        None,
-    )
-    if matched is None:
-        raise ValueError("DICOM series lookup failed")
-
-    member_sig: list[tuple[str, int, int]] = []
-    for sp in matched.slice_paths:
-        sp_res = sp.resolve()
-        st_m = sp_res.stat()
-        member_sig.append((str(sp_res), int(st_m.st_mtime_ns), int(st_m.st_size)))
-    member_hash = hashlib.blake2b(
-        repr(member_sig).encode("utf-8", errors="ignore"),
-        digest_size=16,
-    ).hexdigest()
-    cache_key = (
-        str(fp.parent),
-        matched.series_uid,
-        len(matched.slice_paths),
-        member_hash,
-        bool(anonymize),
-    )
-    with _VOLUME_CACHE_LOCK:
-        cached = _VOLUME_LRU_CACHE.get(cache_key)
-        if cached is not None:
-            _VOLUME_LRU_CACHE.move_to_end(cache_key)
-            return cached
-
-    vol = load_hu_volume(matched)
-    with _VOLUME_CACHE_LOCK:
-        _VOLUME_LRU_CACHE[cache_key] = (matched, vol)
-        _VOLUME_LRU_CACHE.move_to_end(cache_key)
-        while len(_VOLUME_LRU_CACHE) > _VOLUME_CACHE_MAX:
-            _VOLUME_LRU_CACHE.popitem(last=False)
-    return matched, vol
 
 
 def _apply_hu_window(
@@ -796,11 +980,25 @@ def _render_mpr_orthoslices_image(
     )
 
     half = size // 2
+    cell = max(16, half - 4)
 
-    panels = [("Axial", axial, (0, 0)), ("Coronal", coronal, (half, 0)), ("Sagittal", sagittal, (0, half))]
-    for label, im, (ox, oy) in panels:
-        im_fit = im.resize((half - 4, half - 4), Image.Resampling.BILINEAR)
-        canvas.paste(im_fit, (ox + 2, oy + 2))
+    panels = [
+        ("Axial", axial, (0, 0), max(nx * dx, 1e-3), max(ny * dy, 1e-3)),
+        ("Coronal", coronal, (half, 0), max(nx * dx, 1e-3), max(nz * dz, 1e-3)),
+        ("Sagittal", sagittal, (0, half), max(ny * dy, 1e-3), max(nz * dz, 1e-3)),
+    ]
+    for label, im, (ox, oy), phys_w, phys_h in panels:
+        aspect = phys_w / phys_h
+        if aspect >= 1.0:
+            tw = cell
+            th = max(8, int(round(cell / aspect)))
+        else:
+            th = cell
+            tw = max(8, int(round(cell * aspect)))
+        im_fit = im.resize((tw, th), Image.Resampling.BILINEAR)
+        px = ox + 2 + (cell - tw) // 2
+        py = oy + 2 + (cell - th) // 2
+        canvas.paste(im_fit, (px, py))
         draw.rectangle((ox + 2, oy + 2, ox + half - 2, oy + half - 2), outline=(56, 189, 248))
         draw.text((ox + 8, oy + 6), label, fill=(56, 189, 248), font=font)
 

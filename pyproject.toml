@@ -1,6 +1,6 @@
 [project]
 name = "polyvault-radiology"
-version = "1.0.2"
+version = "1.0.3"
 description = "Lightweight 100% local medical & dental 3D imaging library, MPR/Volume viewer, Zero-PHI anonymizer & printable bone/spine exporter (EN/FR)"
 readme = "README.md"
 license = { text = "MIT" }

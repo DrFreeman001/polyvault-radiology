@@ -33,8 +33,10 @@ from backend.archive_vfs import is_virtual_archive_path, materialize_model_path,
 from backend.database import LibraryDatabase
 from backend.dentavault_bridge import export_anonymized_to_dentavault
 from backend.dicom_anatomy_printer import build_anatomical_print_model
-from backend.dicom_anonymizer import anonymize_series_or_folder
+from backend.dicom_anonymizer import anonymize_series_or_folder, get_install_anon_salt
 from backend.dicom_engine import (
+    RADIOLOGY_DICOM_EXTS,
+    RADIOLOGY_VOLUME_EXTS,
     compute_dynamic_window_presets,
     export_webgl_volume_brick,
     extract_dicom_isosurface_glb,
@@ -107,19 +109,42 @@ def _optional_attr(module_name: str, attr_name: str) -> Any:
     return getattr(mod, attr_name, None)
 
 
+_CGNAT_NET_V4 = ipaddress.IPv4Network("100.64.0.0/10")
+
+
 def _is_valid_lan_or_tailscale_host(host_only: str) -> bool:
+    """Allow only private/loopback/link-local/CGNAT IPs, local LAN/Tailscale suffixes, single-label hosts, or explicit allowlist."""
     cleaned = host_only.strip().lower()
     if not cleaned:
         return False
     bare = cleaned[1:-1] if cleaned.startswith("[") and cleaned.endswith("]") else cleaned
     try:
-        ipaddress.ip_address(bare)
-        return True
+        ip = ipaddress.ip_address(bare)
+        if ip.is_loopback or ip.is_private or ip.is_link_local:
+            return True
+        if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET_V4:
+            return True
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            v4 = ip.ipv4_mapped
+            return bool(v4.is_loopback or v4.is_private or v4.is_link_local or v4 in _CGNAT_NET_V4)
+        return False
     except ValueError:
         pass
-    if bare.endswith(".ts.net") or bare.endswith(".local") or bare.endswith(".lan"):
-        return bool(_VALID_HOSTNAME_RE.match(bare))
-    return bool(_VALID_HOSTNAME_RE.match(bare))
+    if not _VALID_HOSTNAME_RE.match(bare):
+        return False
+    extra_allowed = {
+        h.strip().lower()
+        for h in os.environ.get("POLYVAULT_ALLOWED_HOSTS", "").split(",")
+        if h.strip()
+    }
+    if bare in extra_allowed:
+        return True
+    if bare.endswith((".ts.net", ".local", ".lan", ".home.arpa")):
+        return True
+    # Single-label LAN hostnames (e.g., "workstation", "nas-med") contain no dot
+    if "." not in bare:
+        return True
+    return False
 
 
 def _fallback_estimate_filament_and_cost(
@@ -270,10 +295,36 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
+    def _is_loopback_client(self) -> bool:
+        raw_ip = str(self.client_address[0] if self.client_address else "").strip()
+        if not raw_ip:
+            return False
+        try:
+            ip = ipaddress.ip_address(raw_ip)
+            if ip.is_loopback:
+                return True
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                return bool(ip.ipv4_mapped.is_loopback)
+            return False
+        except ValueError:
+            return False
+
+    def _send_security_headers(self, *, csp_nonce: str | None = None) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        script_src = f"'self' 'nonce-{csp_nonce}'" if csp_nonce else "'self'"
+        csp = (
+            f"default-src 'self'; script-src {script_src}; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; connect-src 'self' blob:; font-src 'self' data:; "
+            "object-src 'none'; frame-ancestors 'self'; base-uri 'self'"
+        )
+        self.send_header("Content-Security-Policy", csp)
+
     def _send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         try:
             self.send_response(status)
+            self._send_security_headers()
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
@@ -282,9 +333,17 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
             pass
 
-    def _send_bytes(self, data: bytes, content_type: str, cache_control: str = "no-cache") -> None:
+    def _send_bytes(
+        self,
+        data: bytes,
+        content_type: str,
+        cache_control: str = "no-cache",
+        *,
+        csp_nonce: str | None = None,
+    ) -> None:
         try:
             self.send_response(HTTPStatus.OK)
+            self._send_security_headers(csp_nonce=csp_nonce)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", cache_control)
@@ -296,6 +355,7 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
     def _send_attachment(self, data: bytes, content_type: str, filename: str) -> None:
         safe_name = filename.replace('"', "_")
         self.send_response(HTTPStatus.OK)
+        self._send_security_headers()
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
@@ -415,7 +475,10 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             meta_tag = f'<meta name="polyvault-token" content="{self.server.api_token}" />'
             if "</head>" in html:
                 html = html.replace("</head>", f"  {meta_tag}\n</head>", 1)
-            self._send_bytes(html.encode("utf-8"), ct, cache_control="no-store")
+            csp_nonce = secrets.token_urlsafe(16)
+            if '<script type="importmap">' in html:
+                html = html.replace('<script type="importmap">', f'<script type="importmap" nonce="{csp_nonce}">', 1)
+            self._send_bytes(html.encode("utf-8"), ct, cache_control="no-store", csp_nonce=csp_nonce)
             return
         cache = "public, max-age=3600" if "/vendor/" in f"/{clean}" else "no-cache"
         self._send_bytes(target.read_bytes(), ct, cache_control=cache)
@@ -696,6 +759,17 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json({"error": "Nuage de points indisponible"}, HTTPStatus.NOT_FOUND)
         elif sub == "raw":
+            if not self._is_loopback_client():
+                low_path = str(model.get("path") or "").lower()
+                is_radiology = model.get("family") == "radiology_dicom" or any(
+                    low_path.endswith(ext) for ext in (RADIOLOGY_DICOM_EXTS + RADIOLOGY_VOLUME_EXTS)
+                )
+                if is_radiology:
+                    self._send_json(
+                        {"error": "Raw unanonymized DICOM download is blocked on non-loopback LAN requests"},
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
             try:
                 with materialize_model_path(model["path"]) as src:
                     if src.is_file():
@@ -766,6 +840,9 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 "anonymized": series.anonymized,
                 "shape_zyx": list(vol.shape),
                 "spacing_mm": list(series.spacing_mm),
+                "spacing_calibrated": bool(getattr(series, "spacing_calibrated", True)),
+                "orientation_verified": bool(getattr(series, "orientation_verified", False)),
+                "orientation_warning": str(getattr(series, "orientation_warning", "") or ""),
                 "hu_min": hu_min_val,
                 "hu_max": hu_max_val,
                 "presets": presets,
@@ -1022,6 +1099,12 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 else:
                     self._send_json({"ok": False, "restored": 0, "items": []})
             elif path == "/api/backups/create":
+                if body.get("dest_dir") and not self._is_loopback_client():
+                    self._send_json(
+                        {"error": "Arbitrary host output_dir export is blocked on non-loopback LAN requests"},
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
                 dest_dir = Path(str(body.get("dest_dir"))) if body.get("dest_dir") else (self.server.data_dir / "backups")
                 max_keep = max(1, min(50, int(body.get("max_keep") or 5)))
                 create_fn = _optional_attr("backend.backup_sync", "create_catalog_backup")
@@ -1230,9 +1313,20 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "Série DICOM introuvable"}, HTTPStatus.NOT_FOUND)
                     return
                 raw_inbox = str(body.get("inbox_dir") or body.get("dentavault_inbox_dir") or "").strip()
+                if raw_inbox and not self._is_loopback_client():
+                    self._send_json(
+                        {"error": "Arbitrary host output_dir export is blocked on non-loopback LAN requests"},
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
                 inbox_path = Path(raw_inbox) if raw_inbox else None
+                install_salt = get_install_anon_salt(self.server.data_dir)
                 try:
-                    res = export_anonymized_to_dentavault(Path(m["path"]), dentavault_inbox_dir=inbox_path)
+                    res = export_anonymized_to_dentavault(
+                        Path(m["path"]),
+                        dentavault_inbox_dir=inbox_path,
+                        salt=install_salt,
+                    )
                     self._send_json(res)
                 except FileNotFoundError:
                     self._send_json({"error": "Source DICOM introuvable"}, HTTPStatus.NOT_FOUND)
@@ -1245,23 +1339,37 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 if not m:
                     self._send_json({"error": "Série DICOM introuvable"}, HTTPStatus.NOT_FOUND)
                     return
-                raw_target = str(body.get("target_dir") or "").strip()
+                raw_target = str(body.get("target_dir") or body.get("output_dir") or "").strip()
+                if raw_target and not self._is_loopback_client():
+                    self._send_json(
+                        {"error": "Arbitrary host output_dir export is blocked on non-loopback LAN requests"},
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
                 out_root = Path(raw_target) if raw_target else (self.server.data_dir / "anonymized_dicom")
+                install_salt = get_install_anon_salt(self.server.data_dir)
                 try:
-                    res = anonymize_series_or_folder(Path(m["path"]), out_root)
+                    res = anonymize_series_or_folder(Path(m["path"]), out_root, salt=install_salt)
                     self._send_json(res)
                 except FileNotFoundError:
                     self._send_json({"error": "Source DICOM introuvable"}, HTTPStatus.NOT_FOUND)
                 except ValueError:
                     self._send_json({"error": "Anonymization export failed"}, HTTPStatus.BAD_REQUEST)
             elif path == "/api/dicom/anonymize-folder":
+                if not self._is_loopback_client():
+                    self._send_json(
+                        {"error": "Arbitrary host output_dir export is blocked on non-loopback LAN requests"},
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
                 src_dir = str(body.get("source_dir") or "").strip()
-                dst_dir = str(body.get("target_dir") or "").strip()
+                dst_dir = str(body.get("target_dir") or body.get("output_dir") or "").strip()
                 if not src_dir or not dst_dir:
                     self._send_json({"error": "source_dir et target_dir requis"}, HTTPStatus.BAD_REQUEST)
                     return
+                install_salt = get_install_anon_salt(self.server.data_dir)
                 try:
-                    res = anonymize_series_or_folder(Path(src_dir), Path(dst_dir))
+                    res = anonymize_series_or_folder(Path(src_dir), Path(dst_dir), salt=install_salt)
                     self._send_json(res)
                 except FileNotFoundError:
                     self._send_json({"error": "Source DICOM introuvable"}, HTTPStatus.NOT_FOUND)

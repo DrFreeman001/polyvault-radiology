@@ -76,7 +76,7 @@
 
         <div class="nav-section">
           <div class="nav-section-head">
-            <span class="nav-label" data-i18n="nav_themes">Modalités &amp; Thèmes</span>
+            <span class="nav-label" data-i18n="nav_themes">Thèmes cliniques</span>
           </div>
           <div id="sidebar-themes" class="nav-list"></div>
         </div>
@@ -87,7 +87,7 @@
         </div>
 
         <div class="nav-section">
-          <div class="nav-label" data-i18n="nav_formats">Formats d'imagerie</div>
+          <div class="nav-label" data-i18n="nav_formats">Modalités</div>
           <div id="sidebar-formats" class="format-chips-sidebar"></div>
         </div>
 
@@ -98,7 +98,7 @@
             <div id="sys-backup-status" class="v25-sys-meta" hidden></div>
             <button id="btn-sys-purge-glb" class="mini-btn full-width" data-i18n="v252_sys_purge_glb_btn">🧹 Purger cache 3D (.glb)</button>
             <div id="sys-cache-status" class="v25-sys-meta" hidden></div>
-            <button id="btn-sys-update-check" class="mini-btn full-width" data-i18n="v25_update_check_btn">🔄 Vérifier mises à jour (v1.0.2)</button>
+            <button id="btn-sys-update-check" class="mini-btn full-width" data-i18n="v25_update_check_btn">🔄 Vérifier mises à jour (v1.0.3)</button>
             <div id="sys-update-badge" class="v25-update-badge" hidden></div>
           </div>
         </div>
@@ -181,6 +181,7 @@
           </div>
         </div>
         <div id="viewer-header-actions" class="viewer-header-actions">
+          <button id="btn-dicom-quad-layout" class="btn-secondary" hidden aria-pressed="false" data-i18n="dicom_quad_layout_btn">⊞ Vue 2×2 MPR</button>
           <button id="btn-viewer-fav" class="icon-btn" aria-label="Favorite">☆</button>
           <button id="btn-viewer-capture" class="btn-secondary" data-i18n="viewer_capture">📷 Capturer la miniature</button>
           <button id="btn-viewer-reveal" class="btn-secondary" data-i18n="viewer_reveal">📂 Ouvrir dans l'Explorateur</button>
@@ -188,7 +189,8 @@
         </div>
       </div>
 
-      <div class="viewer-body">
+      <div id="viewer-body" class="viewer-body">
+        <div id="viewer-mpr-workspace" class="viewer-mpr-workspace">
         <div class="viewer-stage">
           <canvas id="studio-canvas" class="studio-canvas"></canvas>
           <div id="viewer-loading" class="viewer-overlay-msg" hidden data-i18n="viewer_loading">Chargement de la géométrie 3D…</div>
@@ -242,6 +244,7 @@
             <div id="viewer-dim-pill" class="dim-pill">—</div>
           </div>
         </div>
+        </div>
 
         <aside id="viewer-inspector" class="viewer-inspector">
           <div class="inspector-section">
@@ -278,10 +281,21 @@
                 <span data-i18n="dicom_metal_guard">Protection Halo Métallique</span>
               </label>
             </div>
-            <div class="dicom-mpr-grid">
+            <div id="dicom-orientation-warning" class="dicom-orient-warning" hidden role="alert" data-i18n="dicom_orient_unverified_warn">⚠️ Orientation anatomique non vérifiée — marqueurs R/L/A/P/S/I masqués.</div>
+            <div id="dicom-mpr-grid" class="dicom-mpr-grid">
               <div class="dicom-slice-card" data-plane="axial">
                 <div class="dicom-slice-frame">
                   <img id="dicom-img-axial" class="dicom-slice-img" alt="Axial MPR" />
+                  <div class="mpr-orient-overlay" aria-hidden="true">
+                    <span class="mpr-orient-mark mpr-orient-top">A</span>
+                    <span class="mpr-orient-mark mpr-orient-bottom">P</span>
+                    <span class="mpr-orient-mark mpr-orient-left">R</span>
+                    <span class="mpr-orient-mark mpr-orient-right">L</span>
+                  </div>
+                  <div id="dicom-scale-axial" class="mpr-scale-bar" hidden aria-hidden="true">
+                    <span class="mpr-scale-line"></span>
+                    <span class="mpr-scale-label tabular-nums"></span>
+                  </div>
                   <div class="dicom-slice-loading" hidden data-i18n="dicom_slice_loading">Chargement de la coupe…</div>
                   <div class="dicom-slice-error" hidden>
                     <span data-i18n="dicom_slice_error">Échec du chargement de la coupe</span>
@@ -289,13 +303,23 @@
                   </div>
                 </div>
                 <div class="dicom-slice-ctrl">
-                  <span id="dicom-lbl-axial" class="tabular-nums">Axial</span>
-                  <input id="dicom-slider-axial" type="range" min="0" max="1" value="0" />
+                  <label id="dicom-lbl-axial" for="dicom-slider-axial" class="tabular-nums">Axial</label>
+                  <input id="dicom-slider-axial" type="range" min="0" max="1" value="0" data-i18n-aria-label="dicom_slider_axial_aria" aria-label="Coupe axiale" />
                 </div>
               </div>
               <div class="dicom-slice-card" data-plane="coronal">
                 <div class="dicom-slice-frame">
                   <img id="dicom-img-coronal" class="dicom-slice-img" alt="Coronal MPR" />
+                  <div class="mpr-orient-overlay" aria-hidden="true">
+                    <span class="mpr-orient-mark mpr-orient-top">S</span>
+                    <span class="mpr-orient-mark mpr-orient-bottom">I</span>
+                    <span class="mpr-orient-mark mpr-orient-left">R</span>
+                    <span class="mpr-orient-mark mpr-orient-right">L</span>
+                  </div>
+                  <div id="dicom-scale-coronal" class="mpr-scale-bar" hidden aria-hidden="true">
+                    <span class="mpr-scale-line"></span>
+                    <span class="mpr-scale-label tabular-nums"></span>
+                  </div>
                   <div class="dicom-slice-loading" hidden data-i18n="dicom_slice_loading">Chargement de la coupe…</div>
                   <div class="dicom-slice-error" hidden>
                     <span data-i18n="dicom_slice_error">Échec du chargement de la coupe</span>
@@ -303,13 +327,23 @@
                   </div>
                 </div>
                 <div class="dicom-slice-ctrl">
-                  <span id="dicom-lbl-coronal" class="tabular-nums">Coronal</span>
-                  <input id="dicom-slider-coronal" type="range" min="0" max="1" value="0" />
+                  <label id="dicom-lbl-coronal" for="dicom-slider-coronal" class="tabular-nums">Coronal</label>
+                  <input id="dicom-slider-coronal" type="range" min="0" max="1" value="0" data-i18n-aria-label="dicom_slider_coronal_aria" aria-label="Coupe coronale" />
                 </div>
               </div>
               <div class="dicom-slice-card" data-plane="sagittal">
                 <div class="dicom-slice-frame">
                   <img id="dicom-img-sagittal" class="dicom-slice-img" alt="Sagittal MPR" />
+                  <div class="mpr-orient-overlay" aria-hidden="true">
+                    <span class="mpr-orient-mark mpr-orient-top">S</span>
+                    <span class="mpr-orient-mark mpr-orient-bottom">I</span>
+                    <span class="mpr-orient-mark mpr-orient-left">A</span>
+                    <span class="mpr-orient-mark mpr-orient-right">P</span>
+                  </div>
+                  <div id="dicom-scale-sagittal" class="mpr-scale-bar" hidden aria-hidden="true">
+                    <span class="mpr-scale-line"></span>
+                    <span class="mpr-scale-label tabular-nums"></span>
+                  </div>
                   <div class="dicom-slice-loading" hidden data-i18n="dicom_slice_loading">Chargement de la coupe…</div>
                   <div class="dicom-slice-error" hidden>
                     <span data-i18n="dicom_slice_error">Échec du chargement de la coupe</span>
@@ -317,8 +351,8 @@
                   </div>
                 </div>
                 <div class="dicom-slice-ctrl">
-                  <span id="dicom-lbl-sagittal" class="tabular-nums">Sagittal</span>
-                  <input id="dicom-slider-sagittal" type="range" min="0" max="1" value="0" />
+                  <label id="dicom-lbl-sagittal" for="dicom-slider-sagittal" class="tabular-nums">Sagittal</label>
+                  <input id="dicom-slider-sagittal" type="range" min="0" max="1" value="0" data-i18n-aria-label="dicom_slider_sagittal_aria" aria-label="Coupe sagittale" />
                 </div>
               </div>
             </div>
@@ -327,7 +361,7 @@
               <div class="dicom-details-body">
                 <div class="dicom-flex-between">
                   <strong class="dicom-sub-title" data-i18n="dicom_raycast_title">🧊 Aperçu Volume 3D (Raycast / MIP)</strong>
-                  <select id="dicom-raycast-mode" class="input-ctrl dicom-compact-select">
+                  <select id="dicom-raycast-mode" class="input-ctrl dicom-compact-select" data-i18n-aria-label="dicom_raycast_mode_aria" aria-label="Mode de rendu volumique">
                     <option value="composite" data-i18n="dicom_raycast_composite">Translucide (Os + Tissus)</option>
                     <option value="mip" data-i18n="dicom_raycast_mip">MIP (Intensité Max)</option>
                   </select>
@@ -359,7 +393,7 @@
                     <strong class="dicom-sub-title" data-i18n="dicom_vol3d_title">🌐 Volume 3D Interactif (PV3V)</strong>
                     <button id="btn-dicom-load-vol3d" class="btn-secondary dicom-compact-btn" data-i18n="dicom_vol3d_load_btn">Charger brique 3D</button>
                   </div>
-                  <canvas id="dicom-vol3d-canvas" width="240" height="180" class="dicom-vol3d-canvas"></canvas>
+                  <canvas id="dicom-vol3d-canvas" width="240" height="180" class="dicom-vol3d-canvas" tabindex="0" role="img" data-i18n-aria-label="dicom_vol3d_canvas_aria" aria-label="Volume 3D interactif — utilisez les flèches pour pivoter"></canvas>
                   <div id="dicom-vol3d-status" class="muted dicom-meta-note"></div>
                 </div>
               </div>
@@ -373,24 +407,24 @@
                 </div>
                 <div class="dicom-window-grid">
                   <div>
-                    <label class="field-label">X min / max (%)</label>
+                    <label class="field-label" for="dicom-roi-x0">X min / max (%)</label>
                     <div class="dicom-pair-row">
-                      <input id="dicom-roi-x0" type="number" min="0" max="90" value="0" step="5" class="input-ctrl tabular-nums" />
-                      <input id="dicom-roi-x1" type="number" min="10" max="100" value="100" step="5" class="input-ctrl tabular-nums" />
+                      <input id="dicom-roi-x0" type="number" min="0" max="90" value="0" step="5" class="input-ctrl tabular-nums" aria-label="ROI X min (%)" />
+                      <input id="dicom-roi-x1" type="number" min="10" max="100" value="100" step="5" class="input-ctrl tabular-nums" aria-label="ROI X max (%)" />
                     </div>
                   </div>
                   <div>
-                    <label class="field-label">Y min / max (%)</label>
+                    <label class="field-label" for="dicom-roi-y0">Y min / max (%)</label>
                     <div class="dicom-pair-row">
-                      <input id="dicom-roi-y0" type="number" min="0" max="90" value="0" step="5" class="input-ctrl tabular-nums" />
-                      <input id="dicom-roi-y1" type="number" min="10" max="100" value="100" step="5" class="input-ctrl tabular-nums" />
+                      <input id="dicom-roi-y0" type="number" min="0" max="90" value="0" step="5" class="input-ctrl tabular-nums" aria-label="ROI Y min (%)" />
+                      <input id="dicom-roi-y1" type="number" min="10" max="100" value="100" step="5" class="input-ctrl tabular-nums" aria-label="ROI Y max (%)" />
                     </div>
                   </div>
                   <div class="dicom-span-2">
-                    <label class="field-label">Z min / max (%)</label>
+                    <label class="field-label" for="dicom-roi-z0">Z min / max (%)</label>
                     <div class="dicom-pair-row">
-                      <input id="dicom-roi-z0" type="number" min="0" max="90" value="0" step="5" class="input-ctrl tabular-nums" />
-                      <input id="dicom-roi-z1" type="number" min="10" max="100" value="100" step="5" class="input-ctrl tabular-nums" />
+                      <input id="dicom-roi-z0" type="number" min="0" max="90" value="0" step="5" class="input-ctrl tabular-nums" aria-label="ROI Z min (%)" />
+                      <input id="dicom-roi-z1" type="number" min="10" max="100" value="100" step="5" class="input-ctrl tabular-nums" aria-label="ROI Z max (%)" />
                     </div>
                   </div>
                 </div>

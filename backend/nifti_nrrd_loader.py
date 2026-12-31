@@ -1,9 +1,11 @@
-"""Pure NumPy + stdlib NIfTI-1 (.nii, .nii.gz) & NRRD (.nrrd) 3D Volume Loader (Zero-PHI)."""
+"""Pure NumPy + stdlib NIfTI-1 (.nii, .nii.gz) & NRRD (.nrrd) 3D Volume Loader (Zero-PHI, LPS-canonical)."""
 
 from __future__ import annotations
 
 import gzip
 import hashlib
+import io
+import itertools
 import math
 import re
 import struct
@@ -13,6 +15,9 @@ from typing import Any
 import numpy as np
 
 NIFTI_NRRD_EXTS: tuple[str, ...] = (".nii", ".nii.gz", ".nrrd")
+
+# Hard cap on decompressed NIfTI/NRRD payload size to prevent gzip-bomb OOM (1.5 GiB)
+MAX_NIFTI_DECOMPRESSED_BYTES: int = 1536 * 1024 * 1024
 
 # NIfTI-1 datatype code -> numpy dtype char (without endianness prefix)
 _NIFTI_DTYPE_MAP: dict[int, tuple[str, int]] = {
@@ -60,6 +65,28 @@ _NRRD_TYPE_MAP: dict[str, str] = {
     "float64": "f8",
 }
 
+# NRRD anatomical `space` name -> diagonal sign vector converting world coords to canonical LPS (+L, +P, +S)
+_NRRD_SPACE_TO_LPS_SIGNS: dict[str, tuple[float, float, float]] = {
+    "left-posterior-superior": (1.0, 1.0, 1.0),
+    "lps": (1.0, 1.0, 1.0),
+    "right-anterior-superior": (-1.0, -1.0, 1.0),
+    "ras": (-1.0, -1.0, 1.0),
+    "left-anterior-superior": (1.0, -1.0, 1.0),
+    "las": (1.0, -1.0, 1.0),
+    "right-posterior-superior": (-1.0, 1.0, 1.0),
+    "rps": (-1.0, 1.0, 1.0),
+    "left-posterior-inferior": (1.0, 1.0, -1.0),
+    "lpi": (1.0, 1.0, -1.0),
+    "right-anterior-inferior": (-1.0, -1.0, -1.0),
+    "rai": (-1.0, -1.0, -1.0),
+    "left-anterior-inferior": (1.0, -1.0, -1.0),
+    "lai": (1.0, -1.0, -1.0),
+    "right-posterior-inferior": (-1.0, 1.0, -1.0),
+    "rpi": (-1.0, 1.0, -1.0),
+}
+
+_RAS_TO_LPS_DIAG = np.diag([-1.0, -1.0, 1.0])
+
 
 def resolve_nifti_nrrd_ext(filename: str | Path) -> str:
     """Return canonical lowercase extension ('.nii.gz', '.nii', '.nrrd') or ''."""
@@ -99,18 +126,158 @@ def _sanitize_spacing(val: float, default: float = 1.0) -> float:
     return default
 
 
-def load_nifti_volume(path: Path) -> tuple[np.ndarray, tuple[float, float, float], dict[str, Any]]:
-    """Load a NIfTI-1 (.nii or .nii.gz) 3D volume as float32 (Z, Y, X) with (dz, dy, dx) mm spacing.
+def _decompress_gzip_bounded(
+    src: Path | bytes,
+    *,
+    max_bytes: int | None = None,
+    chunk_size: int = 4 * 1024 * 1024,
+) -> bytes:
+    """Stream-decompress a gzip file or byte buffer with a strict byte cap to prevent gzip-bomb OOM."""
+    limit = MAX_NIFTI_DECOMPRESSED_BYTES if max_bytes is None else max(1, int(max_bytes))
+    chunks: list[bytes] = []
+    total = 0
 
-    Strips all free-text header comments (descrip, aux_file, extensions) and emits a deterministic Zero-PHI ID.
+    def _drain(gz: gzip.GzipFile) -> None:
+        nonlocal total
+        while True:
+            remaining = limit - total
+            to_read = min(chunk_size, remaining + 1)
+            chunk = gz.read(to_read)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(
+                    f"Decompressed payload exceeds safety limit ({limit} bytes); possible gzip bomb"
+                )
+            chunks.append(chunk)
+
+    if isinstance(src, Path):
+        with gzip.open(src, "rb") as gz:
+            _drain(gz)
+    else:
+        with gzip.GzipFile(fileobj=io.BytesIO(src), mode="rb") as gz:
+            _drain(gz)
+    return b"".join(chunks)
+
+
+def _canonicalize_to_lps(
+    vol_zyx: np.ndarray,
+    spacing_zyx: tuple[float, float, float],
+    m_lps: np.ndarray,
+) -> tuple[np.ndarray, tuple[float, float, float], bool, str]:
+    """Reorient a (Z, Y, X) volume whose voxel->LPS 3x3 matrix is m_lps into canonical LPS (+L, +P, +S).
+
+    m_lps columns 0, 1, 2 correspond to voxel axes X (numpy axis 2), Y (numpy axis 1), Z (numpy axis 0).
+    Returns (vol_lps_zyx, spacing_lps_zyx, orientation_verified, orientation_warning).
+    """
+    m = np.asarray(m_lps, dtype=np.float64)
+    if m.shape != (3, 3) or not np.all(np.isfinite(m)):
+        return vol_zyx, spacing_zyx, False, "Non-finite orientation matrix; assuming raw voxel order"
+
+    col_norms = np.linalg.norm(m, axis=0)
+    if np.any(col_norms <= 1e-6) or abs(float(np.linalg.det(m))) <= 1e-9:
+        return vol_zyx, spacing_zyx, False, "Degenerate orientation matrix; assuming raw voxel order"
+
+    unit_cols = m / col_norms[None, :]
+    # Pick unique 1-to-1 mapping perm[t] = source voxel axis (0=X, 1=Y, 2=Z) for target LPS axis t (0=L, 1=P, 2=S)
+    best_perm = (0, 1, 2)
+    best_score = -1.0
+    for perm in itertools.permutations((0, 1, 2)):
+        score = abs(unit_cols[0, perm[0]]) + abs(unit_cols[1, perm[1]]) + abs(unit_cols[2, perm[2]])
+        if score > best_score:
+            best_score = score
+            best_perm = perm
+
+    min_cos = min(
+        abs(unit_cols[0, best_perm[0]]),
+        abs(unit_cols[1, best_perm[1]]),
+        abs(unit_cols[2, best_perm[2]]),
+    )
+    is_oblique = min_cos < 0.95
+
+    # Map source voxel axis s (0=X,1=Y,2=Z) -> numpy axis (2 - s); target numpy axes are (0=S, 1=P, 2=L)
+    transpose_axes = (2 - best_perm[2], 2 - best_perm[1], 2 - best_perm[0])
+    out = vol_zyx
+    changed = False
+    if transpose_axes != (0, 1, 2):
+        out = np.transpose(out, transpose_axes)
+        changed = True
+
+    # Flip any target axis whose LPS dot product is negative so coordinates increase toward (+L, +P, +S)
+    flip_axes: list[int] = []
+    if m[2, best_perm[2]] < 0.0:
+        flip_axes.append(0)  # S axis (numpy Z)
+    if m[1, best_perm[1]] < 0.0:
+        flip_axes.append(1)  # P axis (numpy Y)
+    if m[0, best_perm[0]] < 0.0:
+        flip_axes.append(2)  # L axis (numpy X)
+    if flip_axes:
+        out = np.flip(out, axis=tuple(flip_axes))
+        changed = True
+
+    if changed:
+        out = np.ascontiguousarray(out, dtype=np.float32)
+
+    # Reorder spacing to match (S=dz, P=dy, L=dx)
+    src_sp_xyz = (spacing_zyx[2], spacing_zyx[1], spacing_zyx[0])
+    dz_new = _sanitize_spacing(col_norms[best_perm[2]], src_sp_xyz[best_perm[2]])
+    dy_new = _sanitize_spacing(col_norms[best_perm[1]], src_sp_xyz[best_perm[1]])
+    dx_new = _sanitize_spacing(col_norms[best_perm[0]], src_sp_xyz[best_perm[0]])
+    new_spacing = (dz_new, dy_new, dx_new)
+
+    warning = "Oblique acquisition matrix snapped to nearest LPS axes" if is_oblique else ""
+    return out, new_spacing, not is_oblique, warning
+
+
+def _nifti_qform_to_ras_matrix(
+    quatern_b: float,
+    quatern_c: float,
+    quatern_d: float,
+    pixdim: tuple[float, ...],
+) -> np.ndarray:
+    """Build 3x3 NIfTI-1 qform voxel->RAS matrix from quaternion (b, c, d) and pixdim[0..3]."""
+    b, c, d = float(quatern_b), float(quatern_c), float(quatern_d)
+    a_sq = 1.0 - (b * b + c * c + d * d)
+    a = math.sqrt(a_sq) if a_sq > 0.0 else 0.0
+    rot = np.array(
+        [
+            [a * a + b * b - c * c - d * d, 2.0 * (b * c - a * d), 2.0 * (b * d + a * c)],
+            [2.0 * (b * c + a * d), a * a + c * c - b * b - d * d, 2.0 * (c * d - a * b)],
+            [2.0 * (b * d - a * c), 2.0 * (c * d + a * b), a * a + d * d - b * b - c * c],
+        ],
+        dtype=np.float64,
+    )
+    qfac = -1.0 if float(pixdim[0]) < 0.0 else 1.0
+    dx = _sanitize_spacing(abs(pixdim[1]), 1.0)
+    dy = _sanitize_spacing(abs(pixdim[2]), 1.0)
+    dz = _sanitize_spacing(abs(pixdim[3]), 1.0)
+    return rot @ np.diag([dx, dy, qfac * dz])
+
+
+def load_nifti_volume(
+    path: Path,
+    *,
+    max_decompressed_bytes: int | None = None,
+) -> tuple[np.ndarray, tuple[float, float, float], dict[str, Any]]:
+    """Load a NIfTI-1 (.nii or .nii.gz) 3D volume canonicalized to LPS float32 (Z, Y, X) with (dz, dy, dx) mm spacing.
+
+    Caps gzip decompression against gzip bombs, strips all free-text header comments, and emits a Zero-PHI ID.
     """
     fp = Path(path)
     if not fp.is_file():
         raise FileNotFoundError(f"NIfTI file not found: {fp}")
 
-    raw_bytes = fp.read_bytes()
-    if fp.name.lower().endswith(".nii.gz") or raw_bytes[:2] == b"\x1f\x8b":
-        raw_bytes = gzip.decompress(raw_bytes)
+    with fp.open("rb") as f_hdr:
+        magic2 = f_hdr.read(2)
+    is_gz = fp.name.lower().endswith(".nii.gz") or magic2 == b"\x1f\x8b"
+    if is_gz:
+        raw_bytes = _decompress_gzip_bounded(fp, max_bytes=max_decompressed_bytes)
+    else:
+        limit = MAX_NIFTI_DECOMPRESSED_BYTES if max_decompressed_bytes is None else max(1, int(max_decompressed_bytes))
+        if fp.stat().st_size > limit:
+            raise ValueError(f"NIfTI file exceeds safety limit ({limit} bytes)")
+        raw_bytes = fp.read_bytes()
 
     if len(raw_bytes) < 348:
         raise ValueError(f"Invalid NIfTI-1 file (too short: {len(raw_bytes)} bytes)")
@@ -140,9 +307,11 @@ def load_nifti_volume(path: Path) -> tuple[np.ndarray, tuple[float, float, float
     dtype_code, itemsize = _NIFTI_DTYPE_MAP[datatype]
 
     pixdim = struct.unpack(f"{endian}8f", raw_bytes[76:108])
-    dx = _sanitize_spacing(abs(pixdim[1]), 1.0)
-    dy = _sanitize_spacing(abs(pixdim[2]), 1.0)
-    dz = _sanitize_spacing(abs(pixdim[3]), 1.0)
+    raw_dx, raw_dy, raw_dz = abs(float(pixdim[1])), abs(float(pixdim[2])), abs(float(pixdim[3]))
+    spacing_calibrated = all(math.isfinite(v) and v > 1e-5 for v in (raw_dx, raw_dy, raw_dz))
+    dx = _sanitize_spacing(raw_dx, 1.0)
+    dy = _sanitize_spacing(raw_dy, 1.0)
+    dz = _sanitize_spacing(raw_dz, 1.0)
     spacing_mm = (dz, dy, dx)
 
     vox_offset_f, scl_slope, scl_inter = struct.unpack(f"{endian}3f", raw_bytes[108:120])
@@ -164,39 +333,79 @@ def load_nifti_volume(path: Path) -> tuple[np.ndarray, tuple[float, float, float
         inter = float(scl_inter) if math.isfinite(scl_inter) else 0.0
         vol = vol * np.float32(scl_slope) + np.float32(inter)
 
+    # Parse NIfTI sform / qform and canonicalize to LPS so RAS/LAS volumes never mirror
+    qform_code, sform_code = struct.unpack(f"{endian}hh", raw_bytes[252:256])
+    orientation_verified = False
+    orientation_warning = ""
+    if sform_code > 0:
+        srow_x = struct.unpack(f"{endian}4f", raw_bytes[280:296])
+        srow_y = struct.unpack(f"{endian}4f", raw_bytes[296:312])
+        srow_z = struct.unpack(f"{endian}4f", raw_bytes[312:328])
+        m_ras = np.array([srow_x[:3], srow_y[:3], srow_z[:3]], dtype=np.float64)
+        m_lps = _RAS_TO_LPS_DIAG @ m_ras
+        sform_norms = np.linalg.norm(m_lps, axis=0)
+        if np.all(np.isfinite(sform_norms)) and np.all(sform_norms > 1e-5):
+            spacing_calibrated = True
+        vol, spacing_mm, orientation_verified, orientation_warning = _canonicalize_to_lps(vol, spacing_mm, m_lps)
+    elif qform_code > 0:
+        qb, qc, qd = struct.unpack(f"{endian}3f", raw_bytes[256:268])
+        m_ras = _nifti_qform_to_ras_matrix(qb, qc, qd, pixdim)
+        m_lps = _RAS_TO_LPS_DIAG @ m_ras
+        vol, spacing_mm, orientation_verified, orientation_warning = _canonicalize_to_lps(vol, spacing_mm, m_lps)
+    else:
+        orientation_verified = False
+        orientation_warning = "NIfTI header missing qform/sform orientation transform; assuming raw voxel order"
+
+    nz_out, ny_out, nx_out = (int(vol.shape[0]), int(vol.shape[1]), int(vol.shape[2]))
     # Zero-PHI: intentionally ignore descrip (148..228), aux_file (228..252), and extension bytes
     anon_id = _compute_zero_phi_id("NII", vol, spacing_mm)
     meta: dict[str, Any] = {
         "format": "nifti",
         "anon_id": anon_id,
         "modality": "NIFTI",
-        "shape_zyx": (nz, ny, nx),
+        "shape_zyx": (nz_out, ny_out, nx_out),
         "spacing_mm": spacing_mm,
+        "spacing_calibrated": spacing_calibrated,
         "datatype_code": int(datatype),
         "phi_stripped": True,
+        "orientation_verified": orientation_verified,
+        "orientation_warning": orientation_warning,
+        "canonical_space": "LPS" if orientation_verified else "UNKNOWN",
     }
     return vol, spacing_mm, meta
 
 
-def _parse_nrrd_space_directions(raw: str) -> tuple[float, float, float] | None:
+def _parse_nrrd_space_directions_matrix(raw: str) -> np.ndarray | None:
+    """Parse NRRD space directions into a 3x3 matrix whose columns are the 3 voxel axis vectors (X, Y, Z)."""
     vecs = re.findall(r"\(([^)]+)\)", raw)
     if len(vecs) < 3:
         return None
-    norms: list[float] = []
+    cols: list[list[float]] = []
     for v_str in vecs[:3]:
         parts = [float(p.strip()) for p in v_str.split(",") if p.strip()]
-        if len(parts) != 3:
+        if len(parts) != 3 or not all(math.isfinite(c) for c in parts):
             return None
-        mag = math.sqrt(sum(c * c for c in parts))
-        norms.append(_sanitize_spacing(mag, 1.0))
+        cols.append(parts)
+    return np.column_stack(cols).astype(np.float64)
+
+
+def _parse_nrrd_space_directions(raw: str) -> tuple[float, float, float] | None:
+    mat = _parse_nrrd_space_directions_matrix(raw)
+    if mat is None:
+        return None
+    norms = [_sanitize_spacing(float(np.linalg.norm(mat[:, i])), 1.0) for i in range(3)]
     # NRRD axes order: (X, Y, Z) -> return (dz, dy, dx)
     return (norms[2], norms[1], norms[0])
 
 
-def load_nrrd_volume(path: Path) -> tuple[np.ndarray, tuple[float, float, float], dict[str, Any]]:
-    """Load an NRRD (NRRD0001..NRRD0005) 3D volume as float32 (Z, Y, X) with (dz, dy, dx) mm spacing.
+def load_nrrd_volume(
+    path: Path,
+    *,
+    max_decompressed_bytes: int | None = None,
+) -> tuple[np.ndarray, tuple[float, float, float], dict[str, Any]]:
+    """Load an NRRD (NRRD0001..NRRD0005) 3D volume canonicalized to LPS float32 (Z, Y, X) with (dz, dy, dx) spacing.
 
-    Strips all free-text comments (#...) and key:=value custom metadata; emits a deterministic Zero-PHI ID.
+    Caps gzip decompression against gzip bombs, strips all free-text comments & custom metadata, and emits a Zero-PHI ID.
     """
     fp = Path(path)
     if not fp.is_file():
@@ -259,16 +468,29 @@ def load_nrrd_volume(path: Path) -> tuple[np.ndarray, tuple[float, float, float]
         raise ValueError(f"Unsupported NRRD endian: {endian_str!r}")
 
     spacing_mm = (1.0, 1.0, 1.0)
+    spacing_calibrated = False
+    sd_matrix: np.ndarray | None = None
     if "space directions" in fields:
+        sd_matrix = _parse_nrrd_space_directions_matrix(fields["space directions"])
         parsed_sd = _parse_nrrd_space_directions(fields["space directions"])
-        if parsed_sd is not None:
+        if parsed_sd is not None and sd_matrix is not None:
+            col_norms = np.linalg.norm(sd_matrix, axis=0)
+            spacing_calibrated = bool(np.all(np.isfinite(col_norms)) and np.all(col_norms > 1e-5))
             spacing_mm = parsed_sd
     elif "spacings" in fields:
         sp_toks = fields["spacings"].split()
         if len(sp_toks) >= 3:
-            dx = _sanitize_spacing(float(sp_toks[0]) if sp_toks[0].lower() != "nan" else 1.0, 1.0)
-            dy = _sanitize_spacing(float(sp_toks[1]) if sp_toks[1].lower() != "nan" else 1.0, 1.0)
-            dz = _sanitize_spacing(float(sp_toks[2]) if sp_toks[2].lower() != "nan" else 1.0, 1.0)
+            raw_vals: list[float | None] = []
+            for tok in sp_toks[:3]:
+                try:
+                    fv = float(tok)
+                    raw_vals.append(fv if (math.isfinite(fv) and fv > 1e-5) else None)
+                except ValueError:
+                    raw_vals.append(None)
+            spacing_calibrated = all(v is not None for v in raw_vals)
+            dx = _sanitize_spacing(raw_vals[0] if raw_vals[0] is not None else 1.0, 1.0)
+            dy = _sanitize_spacing(raw_vals[1] if raw_vals[1] is not None else 1.0, 1.0)
+            dz = _sanitize_spacing(raw_vals[2] if raw_vals[2] is not None else 1.0, 1.0)
             spacing_mm = (dz, dy, dx)
 
     data_file = fields.get("data file") or fields.get("datafile")
@@ -279,7 +501,7 @@ def load_nrrd_volume(path: Path) -> tuple[np.ndarray, tuple[float, float, float]
 
     encoding = fields.get("encoding", "raw").strip().lower()
     if encoding in ("gzip", "gz"):
-        payload_bytes = gzip.decompress(payload_bytes)
+        payload_bytes = _decompress_gzip_bounded(payload_bytes, max_bytes=max_decompressed_bytes)
     elif encoding != "raw":
         raise ValueError(f"Unsupported NRRD encoding: {encoding!r} (supported: raw, gzip)")
 
@@ -292,16 +514,42 @@ def load_nrrd_volume(path: Path) -> tuple[np.ndarray, tuple[float, float, float]
     arr = np.frombuffer(payload_bytes, dtype=dt, count=voxel_count)
     vol = arr.reshape((nz, ny, nx)).astype(np.float32, copy=True)
 
+    # Canonicalize to LPS when anatomical `space` is declared
+    space_key = " ".join(fields.get("space", "").strip().lower().split())
+    orientation_verified = False
+    orientation_warning = ""
+    if space_key in _NRRD_SPACE_TO_LPS_SIGNS:
+        s_lps = _NRRD_SPACE_TO_LPS_SIGNS[space_key]
+        m_world = (
+            sd_matrix
+            if sd_matrix is not None
+            else np.diag([spacing_mm[2], spacing_mm[1], spacing_mm[0]]).astype(np.float64)
+        )
+        m_lps = np.diag(s_lps) @ m_world
+        vol, spacing_mm, orientation_verified, orientation_warning = _canonicalize_to_lps(vol, spacing_mm, m_lps)
+    else:
+        orientation_verified = False
+        orientation_warning = (
+            f"Unsupported NRRD space '{space_key}'; orientation unverified"
+            if space_key
+            else "NRRD header missing anatomical 'space' field; orientation unverified"
+        )
+
+    nz_out, ny_out, nx_out = (int(vol.shape[0]), int(vol.shape[1]), int(vol.shape[2]))
     anon_id = _compute_zero_phi_id("NRRD", vol, spacing_mm)
     meta: dict[str, Any] = {
         "format": "nrrd",
         "anon_id": anon_id,
         "modality": "NRRD",
-        "shape_zyx": (nz, ny, nx),
+        "shape_zyx": (nz_out, ny_out, nx_out),
         "spacing_mm": spacing_mm,
+        "spacing_calibrated": spacing_calibrated,
         "nrrd_type": type_key,
         "encoding": encoding,
         "phi_stripped": True,
+        "orientation_verified": orientation_verified,
+        "orientation_warning": orientation_warning,
+        "canonical_space": "LPS" if orientation_verified else "UNKNOWN",
     }
     return vol, spacing_mm, meta
 
@@ -322,8 +570,9 @@ def write_stripped_nifti_gz(
     dst_path: Path,
     *,
     dtype: Any = np.float32,
+    orientation_verified: bool = True,
 ) -> Path:
-    """Write a clean, Zero-PHI NIfTI-1 (.nii.gz) volume with zero free-text descrip/aux_file/extensions."""
+    """Write a clean, Zero-PHI NIfTI-1 (.nii.gz) volume; only stamps canonical LPS sform when orientation_verified."""
     arr = np.ascontiguousarray(vol_zyx, dtype=dtype)
     if arr.ndim != 3:
         raise ValueError(f"Expected 3D (Z, Y, X) volume, got shape {arr.shape}")
@@ -350,6 +599,12 @@ def write_stripped_nifti_gz(
     struct.pack_into("<hh", hdr, 70, nii_code, bitpix)
     struct.pack_into("<8f", hdr, 76, 1.0, dx, dy, dz, 0.0, 0.0, 0.0, 0.0)
     struct.pack_into("<3f", hdr, 108, 352.0, 1.0, 0.0)
+    if orientation_verified:
+        # Canonical LPS sform (NIfTI sform maps voxel->RAS, so LPS voxel order has (-dx, -dy, +dz) diagonal)
+        struct.pack_into("<hh", hdr, 252, 0, 1)
+        struct.pack_into("<4f", hdr, 280, -dx, 0.0, 0.0, 0.0)
+        struct.pack_into("<4f", hdr, 296, 0.0, -dy, 0.0, 0.0)
+        struct.pack_into("<4f", hdr, 312, 0.0, 0.0, dz, 0.0)
     hdr[344:348] = b"n+1\x00"
 
     raw_vox = np.ascontiguousarray(arr, dtype=np.dtype(le_dt)).tobytes(order="C")
@@ -371,8 +626,9 @@ def write_stripped_nrrd(
     *,
     compress: bool = True,
     dtype: Any = np.float32,
+    orientation_verified: bool = True,
 ) -> Path:
-    """Write a clean, Zero-PHI NRRD0004 volume with zero comments or custom key:=value metadata."""
+    """Write a clean, Zero-PHI NRRD0004 volume; only declares canonical LPS space when orientation_verified."""
     arr = np.ascontiguousarray(vol_zyx, dtype=dtype)
     if arr.ndim != 3:
         raise ValueError(f"Expected 3D (Z, Y, X) volume, got shape {arr.shape}")
@@ -397,10 +653,12 @@ def write_stripped_nrrd(
     encoding = "gzip" if compress else "raw"
     payload = gzip.compress(raw_vox, compresslevel=6) if compress else raw_vox
 
+    space_line = "space: left-posterior-superior\n" if orientation_verified else ""
     header = (
         "NRRD0004\n"
         f"type: {nrrd_type}\n"
         "dimension: 3\n"
+        f"{space_line}"
         f"sizes: {nx} {ny} {nz}\n"
         f"space directions: ({dx:.4f},0,0) (0,{dy:.4f},0) (0,0,{dz:.4f})\n"
         "endian: little\n"

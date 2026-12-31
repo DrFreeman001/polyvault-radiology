@@ -35,9 +35,10 @@ SOFT_COLOR_RGBA = np.array([56, 189, 248, 255], dtype=np.uint8)   # Anatomical c
 @dataclass
 class _BoneComponent:
     index: int
-    mask: np.ndarray  # bool (Z, Y, X)
-    edt_inside: np.ndarray  # float32 mm distance to nearest bone exterior
+    mask: np.ndarray  # cropped bool (dZ, dY, dX) within bbox_zyx
+    edt_inside: np.ndarray  # cropped float32 mm distance to nearest bone exterior within bbox_zyx
     bbox_zyx: tuple[slice, slice, slice]
+    vol_shape_zyx: tuple[int, int, int]
     centroid_xyz: np.ndarray
     volume_cm3: float
     mesh: trimesh.Trimesh
@@ -212,12 +213,7 @@ def _segment_bone_components(
             sub = ndimage.binary_closing(sub, structure=close_struct)
             sub = ndimage.binary_fill_holes(sub)
 
-        full_mask = np.zeros_like(raw_mask, dtype=bool)
-        full_mask[z0:z1, y0:y1, x0:x1] = sub
-
         edt_sub = ndimage.distance_transform_edt(sub, sampling=spacing_mm).astype(np.float32)
-        edt_full = np.zeros(vol.shape, dtype=np.float32)
-        edt_full[z0:z1, y0:y1, x0:x1] = edt_sub
 
         tm, mf = _mask_to_watertight_mesh(sub, spacing_mm, origin_zyx=(z0, y0, x0), smooth_iters=smooth_iters)
         if mf.is_empty() or len(tm.faces) == 0:
@@ -228,9 +224,10 @@ def _segment_bone_components(
         bones.append(
             _BoneComponent(
                 index=idx,
-                mask=full_mask,
-                edt_inside=edt_full,
+                mask=np.ascontiguousarray(sub, dtype=bool),
+                edt_inside=edt_sub,
                 bbox_zyx=(slice(z0, z1), slice(y0, y1), slice(x0, x1)),
+                vol_shape_zyx=(int(vol.shape[0]), int(vol.shape[1]), int(vol.shape[2])),
                 centroid_xyz=centroid,
                 volume_cm3=vol_cm3,
                 mesh=tm,
@@ -317,7 +314,7 @@ def _generate_procedural_discs(
 
     discs: list[manifold3d.Manifold] = []
     anchor_sites: list[tuple[np.ndarray, _BoneComponent]] = []
-    shape = bones[0].mask.shape
+    shape = bones[0].vol_shape_zyx
 
     for i in range(len(bones)):
         for j in range(i + 1, len(bones)):
@@ -342,8 +339,19 @@ def _generate_procedural_discs(
             x0 = max(0, min(b_i[2].start, b_j[2].start) - 2)
             x1 = min(shape[2], max(b_i[2].stop, b_j[2].stop) + 2)
 
-            mi = bi.mask[z0:z1, y0:y1, x0:x1]
-            mj = bj.mask[z0:z1, y0:y1, x0:x1]
+            pair_shape = (z1 - z0, y1 - y0, x1 - x0)
+            mi = np.zeros(pair_shape, dtype=bool)
+            mi[
+                b_i[0].start - z0 : b_i[0].stop - z0,
+                b_i[1].start - y0 : b_i[1].stop - y0,
+                b_i[2].start - x0 : b_i[2].stop - x0,
+            ] = bi.mask
+            mj = np.zeros(pair_shape, dtype=bool)
+            mj[
+                b_j[0].start - z0 : b_j[0].stop - z0,
+                b_j[1].start - y0 : b_j[1].stop - y0,
+                b_j[2].start - x0 : b_j[2].stop - x0,
+            ] = bj.mask
             di = ndimage.distance_transform_edt(~mi, sampling=spacing_mm)
             gap_ij = float(np.min(di[mj])) if np.any(mj) else 999.0
             if gap_ij > max_joint_gap_mm:
@@ -482,17 +490,20 @@ def _generate_mechanical_anchors(
         d_in = inward / norm
         bulb_center = surf_pt + d_in * float(anchor_depth_mm)
 
-        # Query local bone wall thickness (edt_inside) so anchor never pokes through thin opposite cortex
-        vz = int(np.clip(round(bulb_center[2] / dz), 0, bone.edt_inside.shape[0] - 1))
-        vy = int(np.clip(round(bulb_center[1] / dy), 0, bone.edt_inside.shape[1] - 1))
-        vx = int(np.clip(round(bulb_center[0] / dx), 0, bone.edt_inside.shape[2] - 1))
-        local_edt = float(bone.edt_inside[vz, vy, vx])
+        # Query local bone wall thickness (cropped edt_inside) so anchor never pokes through thin opposite cortex
+        def _query_local_edt(pt_xyz: np.ndarray) -> float:
+            lz = int(round(pt_xyz[2] / dz)) - bone.bbox_zyx[0].start
+            ly = int(round(pt_xyz[1] / dy)) - bone.bbox_zyx[1].start
+            lx = int(round(pt_xyz[0] / dx)) - bone.bbox_zyx[2].start
+            ez, ey, ex = bone.edt_inside.shape
+            if 0 <= lz < ez and 0 <= ly < ey and 0 <= lx < ex:
+                return float(bone.edt_inside[lz, ly, lx])
+            return 0.0
+
+        local_edt = _query_local_edt(bulb_center)
         if local_edt < 0.8:
             bulb_center = surf_pt + d_in * (float(anchor_depth_mm) * 0.6)
-            vz = int(np.clip(round(bulb_center[2] / dz), 0, bone.edt_inside.shape[0] - 1))
-            vy = int(np.clip(round(bulb_center[1] / dy), 0, bone.edt_inside.shape[1] - 1))
-            vx = int(np.clip(round(bulb_center[0] / dx), 0, bone.edt_inside.shape[2] - 1))
-            local_edt = float(bone.edt_inside[vz, vy, vx])
+            local_edt = _query_local_edt(bulb_center)
 
         r_bulb = min(1.85, max(0.0, local_edt - 0.5 - clearance))
         if r_bulb < 0.9:
@@ -972,8 +983,9 @@ def add_anon_base_plinth(
     *,
     anon_label: str = "ANON",
     plinth_height_mm: float = 3.0,
+    spacing_calibrated: bool = True,
 ) -> tuple[manifold3d.Manifold, str]:
-    """Fuse a flat 3.0 mm beveled printable pedestal under Z_min with embossed ANON 1:1 label & 10 mm reference notch."""
+    """Fuse a flat 3.0 mm beveled printable pedestal under Z_min with embossed ANON 1:1 (or UNSCALED) label."""
     safe_label = sanitize_anon_label(anon_label)
     if bone_mf.is_empty():
         return bone_mf, safe_label
@@ -985,7 +997,8 @@ def add_anon_base_plinth(
     bevel = 0.8
 
     # Ensure plinth is wide enough to hold the embossed label and 10 mm calibration notch comfortably
-    label_full = f"{safe_label} 1:1"
+    scale_tag = "1:1" if spacing_calibrated else "UNSCALED"
+    label_full = f"{safe_label} {scale_tag}"
     w = max(32.0, (x1 - x0) + 6.0)
     d_body = max(14.0, (y1 - y0) + 4.0)
     d_total = d_body + apron_d
@@ -1235,12 +1248,16 @@ def build_anatomical_print_model(
             else:
                 soft_final_mf = None
 
-    # Optional flat 3.0 mm beveled ANON-XXXX 1:1 base plinth with 10 mm calibration notch
+    # Optional flat 3.0 mm beveled ANON-XXXX 1:1 (or UNSCALED) base plinth with 10 mm calibration notch
+    spacing_calibrated = bool(getattr(series, "spacing_calibrated", True))
+    plinth_scale_tag: str | None = None
     if add_anon_base:
+        plinth_scale_tag = "1:1" if spacing_calibrated else "UNSCALED"
         bone_final_mf, anon_label_used = add_anon_base_plinth(
             bone_final_mf,
             anon_label=anon_label_used,
             plinth_height_mm=3.0,
+            spacing_calibrated=spacing_calibrated,
         )
         if soft_final_mf is not None and not soft_final_mf.is_empty():
             soft_final_mf = soft_final_mf - bone_final_mf
@@ -1301,6 +1318,8 @@ def build_anatomical_print_model(
         "osteotomy_cut": osteotomy_cut,
         "add_anon_base": add_anon_base,
         "anon_label": anon_label_used if add_anon_base else None,
+        "spacing_calibrated": spacing_calibrated,
+        "plinth_scale_tag": plinth_scale_tag,
         "vertex_count": total_verts,
         "face_count": total_faces,
         "is_watertight": is_wt,
