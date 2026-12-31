@@ -1168,6 +1168,48 @@ def render_single_mpr_slice_png_bytes(
     return buf.getvalue()
 
 
+def render_single_mpr_slice_raw16_png_bytes(
+    series: DicomSeriesInfo,
+    vol: np.ndarray,
+    *,
+    plane: str = "axial",
+    index: int | None = None,
+    wl: float = 800.0,
+    ww: float = 2500.0,
+) -> bytes:
+    """Encode a lossless 16-bit (`rg8_u16_be`: R=MSB, G=LSB) MPR slice PNG for WebGL2 GPU enhancement."""
+    wl = _safe_float(wl, 800.0)
+    ww = max(1.0, _safe_float(ww, 2500.0))
+    nz, ny, nx = vol.shape
+    p = str(plane or "axial").strip().lower()
+
+    if p == "coronal":
+        idx = (ny // 2) if index is None else max(0, min(ny - 1, int(index)))
+        sl = vol[:, idx, :][::-1, :]
+    elif p == "sagittal":
+        idx = (nx // 2) if index is None else max(0, min(nx - 1, int(index)))
+        sl = vol[:, :, idx][::-1, :]
+    else:
+        idx = (nz // 2) if index is None else max(0, min(nz - 1, int(index)))
+        sl = vol[idx, :, :]
+
+    arr = np.asarray(sl, dtype=np.float32)
+    low = wl - ww * 0.5
+    high = wl + ww * 0.5
+    norm = np.clip((np.nan_to_num(arr, nan=low) - low) / max(high - low, 1e-4), 0.0, 1.0)
+    if str(getattr(series, "photometric", "MONOCHROME2")).upper() == "MONOCHROME1":
+        norm = 1.0 - norm
+    u16 = np.rint(norm * 65535.0).astype(np.uint16)
+    h, w = u16.shape
+    rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    rgba[:, :, 0] = (u16 >> 8).astype(np.uint8)
+    rgba[:, :, 1] = (u16 & 0xFF).astype(np.uint8)
+    rgba[:, :, 3] = 255
+    buf = io.BytesIO()
+    Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG", compress_level=1)
+    return buf.getvalue()
+
+
 def render_volume_raycast_png(
     file_path: Path,
     *,

@@ -23,7 +23,12 @@ import {
   translateTag,
   translateTheme,
 } from "./i18n.js";
+import { RadiographWebGL2Enhancer } from "./radiograph_webgl.js";
 import { Studio3DViewer } from "./viewer3d.js";
+import { VolumeWebGL2Viewer } from "./volume_webgl.js";
+
+let activeVol3dViewer = null;
+const activeSliceEnhancers = new Map();
 
 const PAGE_SIZE = 120;
 const MV_QUADRANTS = ["0% 0%", "100% 0%", "0% 100%", "100% 100%"];
@@ -3781,6 +3786,7 @@ function resetDicomInspectorState() {
       img.onerror = null;
       img.onwheel = null;
       img.removeAttribute("src");
+      img.hidden = false;
       img.classList.remove("is-loading", "is-error");
       const frame = img.closest(".dicom-slice-frame");
       const loadingEl = frame?.querySelector(".dicom-slice-loading");
@@ -3808,14 +3814,38 @@ function resetDicomInspectorState() {
     dvStatus.hidden = true;
     dvStatus.textContent = "";
   }
+  if (activeVol3dViewer) {
+    try {
+      activeVol3dViewer.dispose();
+    } catch {
+      // ignore
+    }
+    activeVol3dViewer = null;
+  }
+  for (const enh of activeSliceEnhancers.values()) {
+    try {
+      enh.dispose();
+    } catch {
+      // ignore
+    }
+  }
+  activeSliceEnhancers.clear();
+  document.querySelectorAll(".dicom-slice-gpu-canvas").forEach((c) => {
+    c.hidden = true;
+  });
+  const volCtrl = document.getElementById("dicom-vol3d-controls");
+  if (volCtrl) volCtrl.hidden = true;
   const volCanvas = document.getElementById("dicom-vol3d-canvas");
   if (volCanvas) {
     volCanvas.style.display = "none";
     volCanvas.onpointerdown = null;
     volCanvas.onpointermove = null;
     volCanvas.onpointerup = null;
+    volCanvas.onwheel = null;
     volCanvas.onkeydown = null;
   }
+  const radAiWrap = document.getElementById("rad-ai-result-wrap");
+  if (radAiWrap) radAiWrap.hidden = true;
   const volStatus = document.getElementById("dicom-vol3d-status");
   if (volStatus) volStatus.textContent = "";
   const anonLabelEl = document.getElementById("dicom-anon-label");
@@ -3842,6 +3872,76 @@ function setupDicomInspector(m) {
   const sharpSlider = document.getElementById("dicom-sharpness-slider");
   const sharpVal = document.getElementById("dicom-sharpness-val");
   const metalGuardChk = document.getElementById("chk-dicom-metal-guard");
+  const gpu2dChk = document.getElementById("chk-dicom-gpu2d");
+
+  function renderGpu2dAllPlanes() {
+    const { sharpness } = getSharpnessOpts();
+    const s01 = Math.max(0, Math.min(1, sharpness / 100));
+    for (const enh of activeSliceEnhancers.values()) {
+      try {
+        enh.render({ sharpness: s01 });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function loadSliceGpu2d(planeObj, idx, wl, ww) {
+    const frame = planeObj.img?.closest(".dicom-slice-frame");
+    if (!frame) return false;
+    let canvas = frame.querySelector(".dicom-slice-gpu-canvas");
+    if (!canvas) {
+      canvas = document.createElement("canvas");
+      canvas.className = "dicom-slice-gpu-canvas";
+      canvas.setAttribute("aria-hidden", "true");
+      frame.insertBefore(canvas, planeObj.img.nextSibling);
+    }
+    let enh = activeSliceEnhancers.get(planeObj.key);
+    if (!enh) {
+      try {
+        enh = new RadiographWebGL2Enhancer(canvas);
+        activeSliceEnhancers.set(planeObj.key, enh);
+      } catch {
+        canvas.hidden = true;
+        return false;
+      }
+    }
+    const seq = ++planeReqSeq[planeObj.key];
+    const loadingEl = frame.querySelector(".dicom-slice-loading");
+    const errorEl = frame.querySelector(".dicom-slice-error");
+    if (loadingEl) loadingEl.hidden = false;
+    if (errorEl) errorEl.hidden = true;
+
+    const rawImg = new Image();
+    rawImg.crossOrigin = "anonymous";
+    rawImg.onload = () => {
+      if (setupGen !== dicomSetupGeneration || seq !== planeReqSeq[planeObj.key]) return;
+      try {
+        enh.uploadImage(rawImg, true);
+        const { sharpness } = getSharpnessOpts();
+        enh.render({ sharpness: Math.max(0, Math.min(1, sharpness / 100)) });
+        canvas.hidden = false;
+        planeObj.img.hidden = true;
+        if (loadingEl) loadingEl.hidden = true;
+        if (errorEl) errorEl.hidden = true;
+        updatePlaneScaleBar(planeObj.key, rawImg);
+      } catch {
+        canvas.hidden = true;
+        planeObj.img.hidden = false;
+        const url = api.getDicomSliceUrl(m.id, planeObj.key, idx, wl, ww, getActiveRoi(), getSharpnessOpts());
+        loadSliceImage(planeObj.img, planeObj.key, url);
+      }
+    };
+    rawImg.onerror = () => {
+      if (setupGen !== dicomSetupGeneration || seq !== planeReqSeq[planeObj.key]) return;
+      canvas.hidden = true;
+      planeObj.img.hidden = false;
+      const url = api.getDicomSliceUrl(m.id, planeObj.key, idx, wl, ww, getActiveRoi(), getSharpnessOpts());
+      loadSliceImage(planeObj.img, planeObj.key, url);
+    };
+    rawImg.src = api.getDicomSliceRaw16Url(m.id, planeObj.key, idx, wl, ww);
+    return true;
+  }
 
   const planes = [
     { key: "axial", img: document.getElementById("dicom-img-axial"), slider: document.getElementById("dicom-slider-axial"), lbl: document.getElementById("dicom-lbl-axial") },
@@ -4006,6 +4106,14 @@ function setupDicomInspector(m) {
     const wl = Number(wlInput?.value || 800);
     const ww = Number(wwInput?.value || 2500);
     if (planeObj.lbl) planeObj.lbl.textContent = `${planeObj.key.toUpperCase()} ${idx + 1}/${max}`;
+    const useGpu2d = Boolean(gpu2dChk?.checked) && !getActiveRoi();
+    if (useGpu2d && loadSliceGpu2d(planeObj, idx, wl, ww)) {
+      return;
+    }
+    const frame = planeObj.img.closest(".dicom-slice-frame");
+    const gpuCanvas = frame?.querySelector(".dicom-slice-gpu-canvas");
+    if (gpuCanvas) gpuCanvas.hidden = true;
+    planeObj.img.hidden = false;
     const url = api.getDicomSliceUrl(m.id, planeObj.key, idx, wl, ww, getActiveRoi(), getSharpnessOpts());
     loadSliceImage(planeObj.img, planeObj.key, url);
   }
@@ -4064,6 +4172,16 @@ function setupDicomInspector(m) {
   if (sharpChk) {
     sharpChk.onchange = () => {
       syncSharpnessReadout();
+      if (gpu2dChk?.checked && activeSliceEnhancers.size > 0 && !getActiveRoi()) {
+        renderGpu2dAllPlanes();
+        refreshRaycast();
+      } else {
+        refreshAllSlices();
+      }
+    };
+  }
+  if (gpu2dChk) {
+    gpu2dChk.onchange = () => {
       refreshAllSlices();
     };
   }
@@ -4075,8 +4193,13 @@ function setupDicomInspector(m) {
   if (sharpSlider) {
     sharpSlider.oninput = () => {
       syncSharpnessReadout();
-      clearTimeout(dicomRefreshTimers.sharpness);
-      dicomRefreshTimers.sharpness = setTimeout(refreshAllSlices, 80);
+      if (gpu2dChk?.checked && activeSliceEnhancers.size > 0 && !getActiveRoi()) {
+        // Instant 60 FPS GPU WebGL2 update without server round-trip
+        renderGpu2dAllPlanes();
+      } else {
+        clearTimeout(dicomRefreshTimers.sharpness);
+        dicomRefreshTimers.sharpness = setTimeout(refreshAllSlices, 80);
+      }
     };
   }
 
@@ -4454,122 +4577,137 @@ function setupDicomInspector(m) {
               ww: Number(wwInput?.value || 1500),
               suppressMetal: Boolean(document.getElementById("chk-dicom-mar")?.checked),
               roi: getActiveRoi(),
-              maxDim: 96,
+              maxDim: 128,
             });
             const resp = await fetch(url);
             if (setupGen !== dicomSetupGeneration) return;
             if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
             const buf = await resp.arrayBuffer();
             if (setupGen !== dicomSetupGeneration) return;
-            const dv = new DataView(buf);
-            const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
-            if (magic !== "PV3V") throw new Error("Invalid PV3V brick header");
-            // P1-04 & P1-05: Header packs <IIIfff = (nx, ny, nz, sx_mm, sy_mm, sz_mm)
-            const nxBrick = dv.getUint32(4, true);
-            const nyBrick = dv.getUint32(8, true);
-            const nzBrick = dv.getUint32(12, true);
-            const sxMm = Math.max(1e-4, dv.getFloat32(16, true) || 1.0);
-            const syMm = Math.max(1e-4, dv.getFloat32(20, true) || 1.0);
-            const szMm = Math.max(1e-4, dv.getFloat32(24, true) || 1.0);
-            const physX = Math.max(1e-4, nxBrick * sxMm);
-            const physY = Math.max(1e-4, nyBrick * syMm);
-            const physZ = Math.max(1e-4, nzBrick * szMm);
-            // Common pixel-to-physical scale fitting rotated volume bounding sphere without aspect distortion
-            const halfSpan = Math.hypot(physX, physY, physZ) * 0.5;
-            const voxels = new Uint8Array(buf, 28);
+
             volCanvas.style.display = "block";
-            if (volStatus) {
-              volStatus.textContent = t("dicom_vol3d_loaded", { nx: nxBrick, ny: nyBrick, nz: nzBrick });
+            const volControls = document.getElementById("dicom-vol3d-controls");
+            const modeSel = document.getElementById("dicom-vol3d-mode");
+            const threshSl = document.getElementById("dicom-vol3d-thresh");
+            const opSl = document.getElementById("dicom-vol3d-opacity");
+
+            // Try 60 FPS WebGL2 Data3DTexture Raymarcher first (Intel Arc / AMD Radeon / NVIDIA)
+            let glOk = false;
+            try {
+              if (!activeVol3dViewer) {
+                activeVol3dViewer = new VolumeWebGL2Viewer(volCanvas);
+              }
+              const meta3d = activeVol3dViewer.loadPV3VBuffer(buf);
+              if (modeSel) activeVol3dViewer.setMode(modeSel.value || "cinematic_bone");
+              if (threshSl) activeVol3dViewer.setThreshold(Number(threshSl.value || 22) / 100);
+              if (opSl) activeVol3dViewer.setOpacity(Number(opSl.value || 125) / 100);
+              if (volControls) volControls.hidden = false;
+              if (volStatus) {
+                volStatus.textContent = `⚡ WebGL2 3D (${meta3d.nx}×${meta3d.ny}×${meta3d.nz}) · ${meta3d.gpu}`;
+              }
+              if (modeSel) modeSel.onchange = () => activeVol3dViewer?.setMode(modeSel.value);
+              if (threshSl) threshSl.oninput = () => activeVol3dViewer?.setThreshold(Number(threshSl.value) / 100);
+              if (opSl) opSl.oninput = () => activeVol3dViewer?.setOpacity(Number(opSl.value) / 100);
+
+              let dragging = false;
+              let lastX = 0;
+              let lastY = 0;
+              volCanvas.onpointerdown = (ev) => {
+                dragging = true;
+                lastX = ev.clientX;
+                lastY = ev.clientY;
+                volCanvas.setPointerCapture(ev.pointerId);
+              };
+              volCanvas.onpointermove = (ev) => {
+                if (!dragging || !activeVol3dViewer) return;
+                activeVol3dViewer.rotateBy((ev.clientX - lastX) * 0.012, (ev.clientY - lastY) * 0.012);
+                lastX = ev.clientX;
+                lastY = ev.clientY;
+              };
+              volCanvas.onpointerup = () => {
+                dragging = false;
+              };
+              volCanvas.onwheel = (ev) => {
+                ev.preventDefault();
+                activeVol3dViewer?.zoomBy(ev.deltaY > 0 ? 0.92 : 1.08);
+              };
+              volCanvas.onkeydown = (ev) => {
+                const step = ev.shiftKey ? 0.28 : 0.14;
+                if (ev.key === "ArrowLeft") { ev.preventDefault(); activeVol3dViewer?.rotateBy(-step, 0); }
+                else if (ev.key === "ArrowRight") { ev.preventDefault(); activeVol3dViewer?.rotateBy(step, 0); }
+                else if (ev.key === "ArrowUp") { ev.preventDefault(); activeVol3dViewer?.rotateBy(0, -step); }
+                else if (ev.key === "ArrowDown") { ev.preventDefault(); activeVol3dViewer?.rotateBy(0, step); }
+                else if (ev.key === "Home" || ev.key === "0") { ev.preventDefault(); activeVol3dViewer?.resetView(); }
+              };
+              glOk = true;
+            } catch {
+              glOk = false;
             }
-            const ctx = volCanvas.getContext("2d");
-            let yaw = 0.6;
-            let pitch = 0.35;
-            const renderBrick = () => {
-              if (!ctx || setupGen !== dicomSetupGeneration) return;
-              const w = volCanvas.width;
-              const h = volCanvas.height;
-              const img = ctx.createImageData(w, h);
-              const cy = Math.cos(yaw), sy = Math.sin(yaw);
-              const cp = Math.cos(pitch), sp = Math.sin(pitch);
-              const minDim = Math.max(1, Math.min(w, h));
-              const mmPerPx = (2 * halfSpan) / minDim;
-              const halfW = w * 0.5;
-              const halfH = h * 0.5;
-              const steps = 48;
-              for (let py = 0; py < h; py++) {
-                const v = (py + 0.5 - halfH) * mmPerPx;
-                for (let px = 0; px < w; px++) {
-                  const u = (px + 0.5 - halfW) * mmPerPx;
-                  let maxVal = 0;
-                  for (let s = 0; s < steps; s++) {
-                    const depth = ((s / (steps - 1)) * 2 - 1) * halfSpan;
-                    const rx = u * cy - depth * sy;
-                    const rz0 = u * sy + depth * cy;
-                    const ry = v * cp - rz0 * sp;
-                    const rz = v * sp + rz0 * cp;
-                    const ix = Math.floor((rx / physX + 0.5) * nxBrick);
-                    const iy = Math.floor((ry / physY + 0.5) * nyBrick);
-                    const iz = Math.floor((rz / physZ + 0.5) * nzBrick);
-                    if (ix >= 0 && ix < nxBrick && iy >= 0 && iy < nyBrick && iz >= 0 && iz < nzBrick) {
-                      const val = voxels[(iz * nyBrick + iy) * nxBrick + ix];
-                      if (val > maxVal) maxVal = val;
+
+            if (!glOk) {
+              // Transparent CPU 2D-canvas fallback if WebGL2 is unavailable
+              const dv = new DataView(buf);
+              const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+              if (magic !== "PV3V") throw new Error("Invalid PV3V brick header");
+              const nxBrick = dv.getUint32(4, true);
+              const nyBrick = dv.getUint32(8, true);
+              const nzBrick = dv.getUint32(12, true);
+              const sxMm = Math.max(1e-4, dv.getFloat32(16, true) || 1.0);
+              const syMm = Math.max(1e-4, dv.getFloat32(20, true) || 1.0);
+              const szMm = Math.max(1e-4, dv.getFloat32(24, true) || 1.0);
+              const physX = Math.max(1e-4, nxBrick * sxMm);
+              const physY = Math.max(1e-4, nyBrick * syMm);
+              const physZ = Math.max(1e-4, nzBrick * szMm);
+              const halfSpan = Math.hypot(physX, physY, physZ) * 0.5;
+              const voxels = new Uint8Array(buf, 28);
+              if (volStatus) {
+                volStatus.textContent = t("dicom_vol3d_loaded", { nx: nxBrick, ny: nyBrick, nz: nzBrick });
+              }
+              const ctx = volCanvas.getContext("2d");
+              let yaw = 0.6;
+              let pitch = 0.35;
+              const renderBrick = () => {
+                if (!ctx || setupGen !== dicomSetupGeneration) return;
+                const w = volCanvas.width;
+                const h = volCanvas.height;
+                const img = ctx.createImageData(w, h);
+                const cy = Math.cos(yaw), sy = Math.sin(yaw);
+                const cp = Math.cos(pitch), sp = Math.sin(pitch);
+                const minDim = Math.max(1, Math.min(w, h));
+                const mmPerPx = (2 * halfSpan) / minDim;
+                const halfW = w * 0.5;
+                const halfH = h * 0.5;
+                const steps = 48;
+                for (let py = 0; py < h; py++) {
+                  const v = (py + 0.5 - halfH) * mmPerPx;
+                  for (let px = 0; px < w; px++) {
+                    const u = (px + 0.5 - halfW) * mmPerPx;
+                    let maxVal = 0;
+                    for (let s = 0; s < steps; s++) {
+                      const depth = ((s / (steps - 1)) * 2 - 1) * halfSpan;
+                      const rx = u * cy - depth * sy;
+                      const rz0 = u * sy + depth * cy;
+                      const ry = v * cp - rz0 * sp;
+                      const rz = v * sp + rz0 * cp;
+                      const ix = Math.floor((rx / physX + 0.5) * nxBrick);
+                      const iy = Math.floor((ry / physY + 0.5) * nyBrick);
+                      const iz = Math.floor((rz / physZ + 0.5) * nzBrick);
+                      if (ix >= 0 && ix < nxBrick && iy >= 0 && iy < nyBrick && iz >= 0 && iz < nzBrick) {
+                        const val = voxels[(iz * nyBrick + iy) * nxBrick + ix];
+                        if (val > maxVal) maxVal = val;
+                      }
                     }
+                    const off = (py * w + px) * 4;
+                    img.data[off] = Math.min(255, Math.floor(maxVal * 0.92));
+                    img.data[off + 1] = Math.min(255, Math.floor(maxVal * 0.97));
+                    img.data[off + 2] = maxVal;
+                    img.data[off + 3] = 255;
                   }
-                  const off = (py * w + px) * 4;
-                  img.data[off] = Math.min(255, Math.floor(maxVal * 0.92));
-                  img.data[off + 1] = Math.min(255, Math.floor(maxVal * 0.97));
-                  img.data[off + 2] = maxVal;
-                  img.data[off + 3] = 255;
                 }
-              }
-              ctx.putImageData(img, 0, 0);
-            };
-            renderBrick();
-            let dragging = false;
-            let lastX = 0;
-            let lastY = 0;
-            volCanvas.onpointerdown = (ev) => {
-              dragging = true;
-              lastX = ev.clientX;
-              lastY = ev.clientY;
-              volCanvas.setPointerCapture(ev.pointerId);
-            };
-            volCanvas.onpointermove = (ev) => {
-              if (!dragging) return;
-              yaw += (ev.clientX - lastX) * 0.015;
-              pitch = Math.max(-1.2, Math.min(1.2, pitch + (ev.clientY - lastY) * 0.015));
-              lastX = ev.clientX;
-              lastY = ev.clientY;
+                ctx.putImageData(img, 0, 0);
+              };
               renderBrick();
-            };
-            volCanvas.onpointerup = () => {
-              dragging = false;
-            };
-            volCanvas.onkeydown = (ev) => {
-              const step = ev.shiftKey ? 0.28 : 0.14;
-              if (ev.key === "ArrowLeft") {
-                ev.preventDefault();
-                yaw -= step;
-                renderBrick();
-              } else if (ev.key === "ArrowRight") {
-                ev.preventDefault();
-                yaw += step;
-                renderBrick();
-              } else if (ev.key === "ArrowUp") {
-                ev.preventDefault();
-                pitch = Math.max(-1.2, Math.min(1.2, pitch - step));
-                renderBrick();
-              } else if (ev.key === "ArrowDown") {
-                ev.preventDefault();
-                pitch = Math.max(-1.2, Math.min(1.2, pitch + step));
-                renderBrick();
-              } else if (ev.key === "Home" || ev.key === "0") {
-                ev.preventDefault();
-                yaw = 0.6;
-                pitch = 0.35;
-                renderBrick();
-              }
-            };
+            }
           } catch (err) {
             if (setupGen !== dicomSetupGeneration) return;
             showToast(err.message);
@@ -4606,6 +4744,142 @@ function setupDicomInspector(m) {
           } finally {
             if (setupGen === dicomSetupGeneration) rebuildBtn.disabled = false;
           }
+        };
+      }
+
+      // Wire GPU & Illustrative AI Studio panel inside DICOM Inspector
+      const radGpuPill = document.getElementById("rad-gpu-pill");
+      const radAiDeviceSel = document.getElementById("rad-gpu-ai-select");
+      const radGemModelInp = document.getElementById("rad-gemini-model");
+      const radGemKeyInp = document.getElementById("rad-gemini-key");
+      const radSigmaIn = document.getElementById("rad-ai-sigma");
+      const radSigmaVal = document.getElementById("rad-ai-sigma-val");
+      if (radSigmaIn && radSigmaVal) {
+        radSigmaIn.oninput = () => { radSigmaVal.textContent = String(radSigmaIn.value); };
+      }
+      Promise.all([api.getGpuStatus().catch(() => null), api.getAiConfig().catch(() => null)]).then(([inv, aicfg]) => {
+        if (setupGen !== dicomSetupGeneration) return;
+        if (inv && radGpuPill) {
+          const r = inv.active_renderer || {};
+          const a = inv.active_ai || {};
+          radGpuPill.textContent = `⚡ ${r.adapter_name || "WebGL2"} · IA: ${a.label || "CPU"}${inv.ffdnet?.available ? " · FFDNet ✓" : ""}`;
+        }
+        if (inv && radAiDeviceSel && inv.config?.ai_device) radAiDeviceSel.value = inv.config.ai_device;
+        if (aicfg && radGemModelInp) radGemModelInp.value = aicfg.image_model || "gemini-2.5-flash-image";
+        if (aicfg && radGemKeyInp) radGemKeyInp.value = aicfg.api_key_masked || "";
+      });
+      const saveGpuAiBtn = document.getElementById("btn-rad-gpu-ai-save");
+      if (saveGpuAiBtn) {
+        saveGpuAiBtn.onclick = async () => {
+          saveGpuAiBtn.disabled = true;
+          try {
+            await api.saveGpuConfig({ ai_device: radAiDeviceSel?.value || "auto" });
+            await api.saveAiConfig({
+              image_model: radGemModelInp?.value || "gemini-2.5-flash-image",
+              api_key: radGemKeyInp?.value || "",
+            });
+            showToast(t("toast_rad_gpu_ai_saved"));
+          } catch (err) {
+            showToast(err.message);
+          } finally {
+            saveGpuAiBtn.disabled = false;
+          }
+        };
+      }
+      let lastRadAiImage = null;
+      const radCompSl = document.getElementById("rad-compare-slider");
+      if (radCompSl) {
+        radCompSl.oninput = () => {
+          const pct = Math.max(0, Math.min(100, Number(radCompSl.value || 55)));
+          const clipEl = document.getElementById("rad-compare-after-clip");
+          const divEl = document.getElementById("rad-compare-divider");
+          if (clipEl) clipEl.style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
+          if (divEl) divEl.style.left = `${pct}%`;
+        };
+      }
+      const runRadAiBtn = document.getElementById("btn-rad-ai-run");
+      if (runRadAiBtn) {
+        runRadAiBtn.onclick = async () => {
+          if (setupGen !== dicomSetupGeneration) return;
+          const mode = document.getElementById("rad-ai-mode")?.value || "local_directml";
+          const source = document.getElementById("rad-ai-source")?.value || "axial";
+          const preset = document.getElementById("rad-ai-preset")?.value || "cinematic_anatomy";
+          const sigma = Number(radSigmaIn?.value || 16);
+          const customPrompt = document.getElementById("rad-ai-prompt")?.value || "";
+          let imageData = "";
+          if (source === "vol3d" && activeVol3dViewer) {
+            imageData = activeVol3dViewer.capturePngDataUrl();
+          }
+          const planeObj = planes.find((pl) => pl.key === source);
+          const idxVal = planeObj?.slider ? Number(planeObj.slider.value || 0) : undefined;
+          runRadAiBtn.disabled = true;
+          const origLbl = runRadAiBtn.textContent;
+          runRadAiBtn.textContent = t("rad_ai_running");
+          try {
+            const res = await api.aiEnhanceDicom(m.id, {
+              mode,
+              source,
+              preset,
+              sigma,
+              custom_prompt: customPrompt,
+              image_data: imageData,
+              wl: Number(wlInput?.value || 800),
+              ww: Number(wwInput?.value || 2500),
+              index: idxVal,
+            });
+            if (setupGen !== dicomSetupGeneration) return;
+            lastRadAiImage = res.image_data;
+            const wrap = document.getElementById("rad-ai-result-wrap");
+            const imgB = document.getElementById("rad-compare-before");
+            const imgA = document.getElementById("rad-compare-after");
+            const metaEl = document.getElementById("rad-ai-meta");
+            if (imgB) imgB.src = res.before_data || imageData;
+            if (imgA) imgA.src = res.image_data;
+            if (radCompSl) {
+              radCompSl.value = "55";
+              radCompSl.dispatchEvent(new Event("input"));
+            }
+            if (metaEl) {
+              metaEl.textContent = `${res.model_used || res.engine} · ${res.device_used || ""} · ${res.elapsed_ms || 0} ms`;
+            }
+            if (wrap) wrap.hidden = false;
+            showToast(t("toast_rad_ai_ok"));
+          } catch (err) {
+            if (setupGen !== dicomSetupGeneration) return;
+            showToast(err.message);
+          } finally {
+            if (setupGen === dicomSetupGeneration) {
+              runRadAiBtn.disabled = false;
+              runRadAiBtn.textContent = origLbl;
+            }
+          }
+        };
+      }
+      const saveRadThumbBtn = document.getElementById("btn-rad-ai-save-thumb");
+      if (saveRadThumbBtn) {
+        saveRadThumbBtn.onclick = async () => {
+          if (!lastRadAiImage) return;
+          saveRadThumbBtn.disabled = true;
+          try {
+            await api.uploadThumbnail(m.id, lastRadAiImage);
+            const cardImg = document.querySelector(`.model-card[data-id="${m.id}"] img`);
+            if (cardImg) cardImg.src = `/api/models/${m.id}/thumb?t=${Date.now()}`;
+            showToast(t("toast_thumb_saved"));
+          } catch (err) {
+            showToast(err.message);
+          } finally {
+            saveRadThumbBtn.disabled = false;
+          }
+        };
+      }
+      const dlRadBtn = document.getElementById("btn-rad-ai-download");
+      if (dlRadBtn) {
+        dlRadBtn.onclick = () => {
+          if (!lastRadAiImage) return;
+          const a = document.createElement("a");
+          a.href = lastRadAiImage;
+          a.download = `${(m.name || "radiology_ai").replace(/[^a-zA-Z0-9._-]+/g, "_")}_illustrative.png`;
+          a.click();
         };
       }
 

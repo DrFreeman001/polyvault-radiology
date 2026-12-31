@@ -11,7 +11,8 @@
 ## Fonctionnalités principales
 
 - **100 % Imagerie Médicale (zéro surcharge Maker/CAO) :** Indexe uniquement `.dcm`, `.dicom` (CBCT, Scanner CT, IRM), `.pano`, `.rvg` (radios dentaires 2D), `.nii`, `.nii.gz` (NIfTI-1) et `.nrrd` (NRRD). Sans OpenCASCADE, sans Draco ni outils Maker (`~50 %` plus léger).
-- **Viewer MPR 3 Plans & Volume 3D :** Coupes Axiale / Coronale / Sagittale interactives avec fenêtrages Hounsfield (`WL/WW`), auto-fenêtrage dynamique pour IRM et clichés 2D, aperçu interactif `PV3V` MIP sur canvas 2D CPU couplé au Raycast 3D orthographique haute résolution côté serveur (`MIP` & `Composite` translucide), recadrage ROI 3D et réduction des artéfacts métalliques (`MAR`).
+- **Viewer MPR 3 Plans & Volume 3D WebGL2 GPU 60 FPS :** Coupes Axiale / Coronale / Sagittale interactives avec fenêtrages Hounsfield (`WL/WW`), **netteté 2D GPU 16-bit WebGL2** temps réel (`< 2 ms` sur Intel Arc / AMD Radeon / NVIDIA), **raymarcher volumique 3D WebGL2 `Data3DTexture`** (5 modes Blinn-Phong Os Cinématique / Arcade Dentaire / Translucide / MIP / Rayon-X avec interpolation trilinéaire matérielle), recadrage ROI 3D et réduction des artéfacts métalliques (`MAR`).
+- **Débruitage GPU Local & Studio IA Illustratif Opt-In (Non-Diagnostique, Zéro-PHI) :** Débruitage neuronal 100 % hors-ligne via **ONNX Runtime DirectML** (`MIT FFDNet-Gray` sur Intel Arc et AMD Radeon ; NVIDIA CUDA auto-détecté) et embellissement illustratif opt-in **Google Gemini Image** (`gemini-2.5-flash-image`, pixels seuls, zéro métadonnée patient, badge non-clinique explicite) avec comparateur Avant/Après.
 - **Extraction Anatomique Imprimable (`.stl` & Rachis Monobloc `PLA + TPU` `.3mf`) :** Génère des crânes/os étanches (`.stl`) ou des assemblages rachis/articulations monobloc avec disques, tendons, ancrages mécaniques, coupes d'ostéotomie (pions/aimants) et socle biseauté `ANON-XXXX` 1:1 (`.3mf`), prévisualisés directement en 3D sans polluer la bibliothèque médicale.
 - **Confidentialité Zéro-PHI & Pont `DentalVault 3D` :** Hachage patient `ANON-XXXXXXXX` automatique, exportateur anonymisé DICOM PS3.15 non destructif (interface + CLI `--anonymize-dicom`) et transfert anonymisé vers `DentalVault 3D` (`handoff_manifest.json`).
 - **Catalogue Multi-Disques & NAS SMB Turbo :** Regroupement rapide par `SeriesInstanceUID`, recherche FTS5, modalités cliniques, collections, favoris, déduplication `BLAKE2b` + quarantaine et sauvegarde SQLite `.db.gz`.
@@ -22,7 +23,7 @@
 ## Démarrage rapide
 
 ### Installateur Windows (Recommandé)
-Téléchargez `PolyVaultRadiology-1.0.0-setup.exe` depuis les [Releases GitHub](https://github.com/DrFreeman001/polyvault-radiology/releases) (installation utilisateur, sans droits administrateur).
+Téléchargez `PolyVaultRadiology-1.1.0-setup.exe` depuis les [Releases GitHub](https://github.com/DrFreeman001/polyvault-radiology/releases) (installation utilisateur, sans droits administrateur).
 
 ### Exécution depuis les sources (Python 3.12+)
 ```powershell

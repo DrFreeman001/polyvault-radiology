@@ -150,6 +150,17 @@ export const api = {
   lifecycleShutdown: () =>
     requestJSON("/api/lifecycle/shutdown", { method: "POST", body: JSON.stringify({}) }),
 
+  getGpuStatus: (refresh = false) =>
+    requestJSON(refresh ? "/api/system/gpu?refresh=1" : "/api/system/gpu"),
+  saveGpuConfig: (payload) =>
+    requestJSON("/api/system/gpu", { method: "POST", body: JSON.stringify(payload) }),
+  getAiConfig: () => requestJSON("/api/dicom/ai-config"),
+  saveAiConfig: (payload) =>
+    requestJSON("/api/dicom/ai-config", { method: "POST", body: JSON.stringify(payload) }),
+  getDicomSliceRaw16Url: (id, plane, index, wl, ww) =>
+    `/api/dicom/${id}/slice-raw16?plane=${encodeURIComponent(plane)}&index=${encodeURIComponent(index)}&wl=${encodeURIComponent(wl)}&ww=${encodeURIComponent(ww)}`,
+  aiEnhanceDicom: (id, payload) =>
+    requestJSON(`/api/dicom/${id}/ai-enhance`, { method: "POST", body: JSON.stringify(payload) }),
   getDicomInfo: (id) => requestJSON(`/api/dicom/${id}/info`),
   getDicomSliceUrl: (id, plane, index, wl, ww, roi = null, { sharpness = 0, metalGuard = true } = {}) => {
     let url = `/api/dicom/${id}/slice?plane=${encodeURIComponent(plane)}&index=${encodeURIComponent(index)}&wl=${encodeURIComponent(wl)}&ww=${encodeURIComponent(ww)}`;

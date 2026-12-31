@@ -29,6 +29,12 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from backend import __version__
 from backend import thumbnails as _thumbnails_mod
+from backend.ai_studio import (
+    RADIOLOGY_AI_PRESETS,
+    enhance_radiology_image,
+    load_ai_config,
+    save_ai_config,
+)
 from backend.archive_vfs import is_virtual_archive_path, materialize_model_path, split_archive_path
 from backend.database import LibraryDatabase
 from backend.dentavault_bridge import export_anonymized_to_dentavault
@@ -42,9 +48,11 @@ from backend.dicom_engine import (
     extract_dicom_isosurface_glb,
     get_cached_series_from_file,
     render_single_mpr_slice_png_bytes,
+    render_single_mpr_slice_raw16_png_bytes,
     render_volume_raycast_png,
 )
 from backend.formats import list_formats_grouped
+from backend.gpu_runtime import detect_gpu_inventory, load_gpu_config, save_gpu_config
 from backend.parsers import parse_3d_file
 from backend.scanner import (
     ScanManager,
@@ -544,6 +552,14 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 else:
                     backups = []
                 self._send_json({"backups": backups, "backup_dir": str(backup_dir)})
+            elif path == "/api/system/gpu":
+                gpu_cfg_path = self.server.data_dir / "gpu_config.json"
+                refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                inv = detect_gpu_inventory(load_gpu_config(gpu_cfg_path), refresh=refresh)
+                inv["ai_presets"] = RADIOLOGY_AI_PRESETS
+                self._send_json(inv)
+            elif path == "/api/dicom/ai-config":
+                self._send_json(load_ai_config(self.server.data_dir / "ai_config.json", mask_secret=True))
             elif path == "/api/system/cache-stats":
                 def _scan_dir_stats(target_dir: Path) -> tuple[int, int]:
                     count = 0
@@ -888,6 +904,23 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 roi=roi_dict,
                 sharpness=sharpness,
                 metal_guard=metal_guard,
+            )
+            self._send_bytes(png_bytes, "image/png", cache_control="no-store")
+            return
+
+        if sub == "slice-raw16":
+            plane = qs.get("plane", ["axial"])[0]
+            raw_idx = qs.get("index", [""])[0]
+            idx = int(raw_idx) if raw_idx.lstrip("-").isdigit() else None
+            wl = _safe_float(qs.get("wl", ["800"])[0], 800.0)
+            ww = _safe_float(qs.get("ww", ["2500"])[0], 2500.0)
+            png_bytes = render_single_mpr_slice_raw16_png_bytes(
+                series,
+                vol,
+                plane=plane,
+                index=idx,
+                wl=wl,
+                ww=ww,
             )
             self._send_bytes(png_bytes, "image/png", cache_control="no-store")
             return
@@ -1332,6 +1365,52 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "Source DICOM introuvable"}, HTTPStatus.NOT_FOUND)
                 except ValueError:
                     self._send_json({"error": "Anonymization export failed"}, HTTPStatus.BAD_REQUEST)
+            elif path == "/api/system/gpu":
+                gpu_cfg_path = self.server.data_dir / "gpu_config.json"
+                cfg = save_gpu_config(gpu_cfg_path, body if isinstance(body, dict) else {})
+                inv = detect_gpu_inventory(cfg, refresh=True)
+                inv["ai_presets"] = RADIOLOGY_AI_PRESETS
+                self._send_json(inv)
+            elif path == "/api/dicom/ai-config":
+                self._send_json(save_ai_config(self.server.data_dir / "ai_config.json", body if isinstance(body, dict) else {}))
+            elif path.startswith("/api/dicom/") and path.endswith("/ai-enhance"):
+                parts = [p for p in path.split("/") if p]
+                model_id = int(parts[2])
+                m = self.server.db.get_model(model_id)
+                if not m:
+                    self._send_json({"error": "Série DICOM introuvable"}, HTTPStatus.NOT_FOUND)
+                    return
+                img_data = str(body.get("image_data") or "").strip()
+                if not img_data:
+                    # Render clean anonymized server-side slice if frontend didn't pass a canvas snapshot
+                    plane = str(body.get("source") or "axial").strip().lower()
+                    if plane not in ("axial", "coronal", "sagittal"):
+                        plane = "axial"
+                    wl = _safe_float(body.get("wl", 800.0), 800.0)
+                    ww = _safe_float(body.get("ww", 2500.0), 2500.0)
+                    raw_idx = body.get("index")
+                    idx = int(raw_idx) if raw_idx is not None and str(raw_idx).lstrip("-").isdigit() else None
+                    series, vol = get_cached_series_from_file(Path(m["path"]), anonymize=True)
+                    png_bytes = render_single_mpr_slice_png_bytes(
+                        series, vol, plane=plane, index=idx, wl=wl, ww=ww, size=512
+                    )
+                    img_data = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+                try:
+                    res = enhance_radiology_image(
+                        img_data,
+                        mode=str(body.get("mode", "local_directml")),
+                        preset=str(body.get("preset", "cinematic_anatomy")),
+                        sigma=float(body.get("sigma", 16.0)),
+                        custom_prompt=str(body.get("custom_prompt", "")),
+                        ai_config_path=self.server.data_dir / "ai_config.json",
+                        gpu_config_path=self.server.data_dir / "gpu_config.json",
+                        model_override=body.get("model_override"),
+                    )
+                    self._send_json(res)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                except (RuntimeError, FileNotFoundError) as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_GATEWAY)
             elif path.startswith("/api/dicom/") and path.endswith("/export-anonymized"):
                 parts = [p for p in path.split("/") if p]
                 model_id = int(parts[2])

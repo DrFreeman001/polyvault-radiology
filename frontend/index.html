@@ -280,6 +280,10 @@
                 <input type="checkbox" id="chk-dicom-metal-guard" checked />
                 <span data-i18n="dicom_metal_guard">Protection Halo Métallique</span>
               </label>
+              <label class="check-inline dicom-metal-guard-row">
+                <input type="checkbox" id="chk-dicom-gpu2d" checked />
+                <span data-i18n="dicom_gpu2d_mode">⚡ Rendu 2D GPU 16-bit (WebGL2 60 FPS)</span>
+              </label>
             </div>
             <div id="dicom-orientation-warning" class="dicom-orient-warning" hidden role="alert" data-i18n="dicom_orient_unverified_warn">⚠️ Orientation anatomique non vérifiée — marqueurs R/L/A/P/S/I masqués.</div>
             <div id="dicom-mpr-grid" class="dicom-mpr-grid">
@@ -390,12 +394,98 @@
                 </div>
                 <div class="dicom-vol3d-block">
                   <div class="dicom-flex-between">
-                    <strong class="dicom-sub-title" data-i18n="dicom_vol3d_title">🌐 Volume 3D Interactif (PV3V)</strong>
+                    <strong class="dicom-sub-title" data-i18n="dicom_vol3d_title">🌐 Volume 3D Interactif (WebGL2 GPU)</strong>
                     <button id="btn-dicom-load-vol3d" class="btn-secondary dicom-compact-btn" data-i18n="dicom_vol3d_load_btn">Charger brique 3D</button>
                   </div>
-                  <canvas id="dicom-vol3d-canvas" width="240" height="180" class="dicom-vol3d-canvas" tabindex="0" role="img" data-i18n-aria-label="dicom_vol3d_canvas_aria" aria-label="Volume 3D interactif — utilisez les flèches pour pivoter"></canvas>
+                  <div id="dicom-vol3d-controls" class="dicom-window-grid dicom-mt-sm" hidden>
+                    <div class="dicom-span-2">
+                      <label class="field-label" for="dicom-vol3d-mode" data-i18n="dicom_vol3d_mode_label">Rendu GPU 60 FPS</label>
+                      <select id="dicom-vol3d-mode" class="input-ctrl full-width">
+                        <option value="cinematic_bone" data-i18n="vol3d_mode_bone">🦴 Os Cinématique (Blinn-Phong)</option>
+                        <option value="dental_arch" data-i18n="vol3d_mode_dental">🦷 Arcade Dentaire (Émail + Dentine)</option>
+                        <option value="translucent" data-i18n="vol3d_mode_translucent">🧊 Translucide (Tissus + Os)</option>
+                        <option value="mip" data-i18n="vol3d_mode_mip">⚡ MIP (Intensité Max GPU)</option>
+                        <option value="xray" data-i18n="vol3d_mode_xray">🩻 Rayon-X Atténué</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label class="field-label" for="dicom-vol3d-thresh" data-i18n="dicom_vol3d_thresh">Seuil densité</label>
+                      <input id="dicom-vol3d-thresh" type="range" min="4" max="85" value="22" class="full-width" />
+                    </div>
+                    <div>
+                      <label class="field-label" for="dicom-vol3d-opacity" data-i18n="dicom_vol3d_opacity">Opacité</label>
+                      <input id="dicom-vol3d-opacity" type="range" min="30" max="280" value="125" class="full-width" />
+                    </div>
+                  </div>
+                  <canvas id="dicom-vol3d-canvas" width="480" height="360" class="dicom-vol3d-canvas" tabindex="0" role="img" data-i18n-aria-label="dicom_vol3d_canvas_aria" aria-label="Volume 3D interactif — utilisez les flèches pour pivoter"></canvas>
                   <div id="dicom-vol3d-status" class="muted dicom-meta-note"></div>
                 </div>
+              </div>
+            </details>
+            <details id="dicom-ai-studio-box" class="dicom-details">
+              <summary data-i18n="rad_ai_title">✨ Embellissement GPU &amp; IA (Illustratif)</summary>
+              <div class="dicom-details-body">
+                <div id="rad-gpu-pill" class="gpu-status-pill" data-i18n="gpu_detecting">⚡ Détection GPU…</div>
+                <div class="rad-nonclinical-badge" data-i18n="rad_ai_nonclinical">⚠️ Mode illustratif / éducatif — Non-diagnostique (Zéro-PHI)</div>
+                <label class="field-label" for="rad-ai-mode" data-i18n="rad_ai_engine_label">Moteur d'amélioration</label>
+                <select id="rad-ai-mode" class="input-ctrl full-width">
+                  <option value="local_directml" data-i18n="rad_ai_mode_local">⚡ GPU Local DirectML (FFDNet-Gray, 100 % hors-ligne)</option>
+                  <option value="gemini" data-i18n="rad_ai_mode_gemini">✨ Google Gemini Image (Illustratif opt-in)</option>
+                </select>
+                <label class="field-label" for="rad-ai-source" data-i18n="rad_ai_source_label">Source</label>
+                <select id="rad-ai-source" class="input-ctrl full-width">
+                  <option value="axial" data-i18n="rad_src_axial">Coupe Axiale</option>
+                  <option value="coronal" data-i18n="rad_src_coronal">Coupe Coronale</option>
+                  <option value="sagittal" data-i18n="rad_src_sagittal">Coupe Sagittale</option>
+                  <option value="vol3d" data-i18n="rad_src_vol3d">Volume 3D WebGL2</option>
+                </select>
+                <label class="field-label" for="rad-ai-preset" data-i18n="rad_ai_preset_label">Style</label>
+                <select id="rad-ai-preset" class="input-ctrl full-width">
+                  <option value="cinematic_anatomy" data-i18n="rad_preset_cinematic">Anatomie 3D Cinématique</option>
+                  <option value="clean_radiograph" data-i18n="rad_preset_clean">Radio Ultra-Nette</option>
+                  <option value="atlas_illustration" data-i18n="rad_preset_atlas">Illustration Atlas</option>
+                  <option value="print_preview" data-i18n="rad_preset_print">Aperçu Impression PLA</option>
+                </select>
+                <label class="field-label" for="rad-ai-sigma">
+                  <span data-i18n="rad_ai_sigma_label">Force débruitage GPU (Sigma)</span> : <span id="rad-ai-sigma-val" class="tabular-nums">16</span>
+                </label>
+                <input id="rad-ai-sigma" type="range" min="4" max="40" value="16" class="full-width" />
+                <label class="field-label" for="rad-ai-prompt" data-i18n="rad_ai_prompt_label">Consigne libre (Gemini, optionnel)</label>
+                <input id="rad-ai-prompt" type="text" class="input-ctrl full-width" data-i18n-placeholder="rad_ai_prompt_ph" placeholder="Ex: contraste osseux marqué, fond sombre…" />
+                <button id="btn-rad-ai-run" type="button" class="btn-primary full-width dicom-mt-sm" data-i18n="rad_ai_run_btn">✨ Embellir l'image</button>
+
+                <div id="rad-ai-result-wrap" class="ai-studio-result-wrap" hidden>
+                  <div class="ai-compare-stage">
+                    <img id="rad-compare-before" class="ai-compare-img" alt="Before" />
+                    <div id="rad-compare-after-clip" class="ai-compare-after-clip">
+                      <img id="rad-compare-after" class="ai-compare-img" alt="After AI" />
+                    </div>
+                    <div id="rad-compare-divider" class="ai-compare-divider"></div>
+                  </div>
+                  <input id="rad-compare-slider" type="range" min="0" max="100" value="55" class="full-width" aria-label="Before/After comparison" />
+                  <div id="rad-ai-meta" class="muted dicom-meta-note"></div>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <button id="btn-rad-ai-save-thumb" type="button" class="btn-primary" style="flex:1;" data-i18n="rad_ai_save_thumb">💾 Définir comme miniature</button>
+                    <button id="btn-rad-ai-download" type="button" class="btn-secondary" data-i18n="rad_ai_download">⬇ PNG</button>
+                  </div>
+                </div>
+
+                <details class="dicom-details dicom-mt-sm">
+                  <summary data-i18n="rad_gpu_settings_title">⚙️ Réglages GPU (Intel Arc / AMD) &amp; Clé Gemini</summary>
+                  <div class="dicom-details-body">
+                    <label class="field-label" for="rad-gpu-ai-select" data-i18n="gpu_ai_device_label">Accélération IA locale</label>
+                    <select id="rad-gpu-ai-select" class="input-ctrl full-width">
+                      <option value="auto" data-i18n="gpu_ai_auto">Auto (CUDA → DirectML → CPU)</option>
+                      <option value="directml" data-i18n="gpu_ai_directml">DirectML (Intel Arc / AMD)</option>
+                      <option value="cpu" data-i18n="gpu_ai_cpu">CPU uniquement</option>
+                    </select>
+                    <label class="field-label" for="rad-gemini-model" data-i18n="ai_image_model_label">Modèle Gemini Image</label>
+                    <input id="rad-gemini-model" type="text" class="input-ctrl full-width" value="gemini-2.5-flash-image" />
+                    <label class="field-label" for="rad-gemini-key" data-i18n="rad_gemini_key_label">Clé API Gemini (optionnel)</label>
+                    <input id="rad-gemini-key" type="password" class="input-ctrl full-width" placeholder="AIza..." />
+                    <button id="btn-rad-gpu-ai-save" type="button" class="btn-secondary full-width dicom-mt-sm" data-i18n="rad_gpu_ai_save_btn">💾 Enregistrer GPU &amp; Gemini</button>
+                  </div>
+                </details>
               </div>
             </details>
             <details class="dicom-details">
